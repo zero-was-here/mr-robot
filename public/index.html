@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Mr Robot Terminal</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="terminal-shell">
+      <section class="terminal" aria-label="Mr Robot chat">
+        <header class="terminal-header">
+          <div class="terminal-title">
+            <span class="status-dot" id="statusDot" aria-hidden="true"></span>
+            <div>
+              <h1>mr_robot@localhost:~</h1>
+              <p id="connectionStatus">booting secure channel...</p>
+            </div>
+          </div>
+
+          <div class="header-actions">
+            <button class="icon-button" id="newChat" type="button" title="New chat" aria-label="New chat">
+              <span aria-hidden="true">+</span>
+            </button>
+            <button class="icon-button" id="clearChat" type="button" title="Clear chat" aria-label="Clear chat">
+              <span aria-hidden="true">x</span>
+            </button>
+          </div>
+        </header>
+
+        <div class="messages" id="messages" aria-live="polite"></div>
+
+        <form class="composer" id="chatForm">
+          <span class="prompt-symbol" aria-hidden="true">$</span>
+          <textarea
+            id="messageInput"
+            rows="1"
+            placeholder="type your command..."
+            autocomplete="off"
+            spellcheck="true"
+          ></textarea>
+          <button class="stop-button" id="stopButton" type="button" hidden>STOP</button>
+          <button class="send-button" id="sendButton" type="submit" title="Send" aria-label="Send">
+            <span aria-hidden="true">&gt;</span>
+          </button>
+        </form>
+      </section>
+    </main>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

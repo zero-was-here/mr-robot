@@ -1,0 +1,14 @@
+{
+  "name": "local-ai-agent-starter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node server/index.js",
+    "start": "node server/index.js",
+    "check": "node --check server/index.js && node --check server/ollamaClient.js && node --check server/agent/toolRegistry.js && node --check server/agent/shellTool.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
