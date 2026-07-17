@@ -19,7 +19,13 @@ export async function getOllamaModels() {
   return Array.isArray(data.models) ? data.models : [];
 }
 
-export async function* streamOllamaChat({ model, messages, options = {} }) {
+export async function* streamOllamaChat({
+  model,
+  messages,
+  options = {},
+  tools,
+  signal
+}) {
   const response = await fetch(`${OLLAMA_HOST}/api/chat`, {
     method: "POST",
     headers: {
@@ -29,8 +35,10 @@ export async function* streamOllamaChat({ model, messages, options = {} }) {
       model,
       messages,
       options,
+      ...(Array.isArray(tools) && tools.length ? { tools } : {}),
       stream: true
-    })
+    }),
+    signal
   });
 
   if (!response.ok) {
@@ -68,6 +76,13 @@ export async function* streamOllamaChat({ model, messages, options = {} }) {
         yield {
           type: "token",
           content: payload.message.content
+        };
+      }
+
+      if (Array.isArray(payload.message?.tool_calls)) {
+        yield {
+          type: "tool_calls",
+          toolCalls: payload.message.tool_calls
         };
       }
 

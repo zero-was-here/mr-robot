@@ -1,12 +1,14 @@
 import { spawn } from "node:child_process";
-import os from "node:os";
+import path from "node:path";
+import { resolveWorkspacePath, WORKSPACE_ROOT } from "./workspace.js";
 
 const DEFAULT_TIMEOUT_MS = parsePositiveInteger(
   process.env.AGENT_SHELL_TIMEOUT_MS || "120000"
 );
 const MAX_OUTPUT_CHARS = 32000;
 const MAX_COMMAND_CHARS = 2400;
-const DEFAULT_CWD = process.env.AGENT_CWD || os.homedir();
+const DEFAULT_CWD = WORKSPACE_ROOT;
+const DEFAULT_PATH = buildShellPath(process.env.PATH);
 
 const blockedPatterns = [
   {
@@ -68,16 +70,36 @@ export async function runShellCommand(command, options = {}) {
 
   const cwd = options.cwd || DEFAULT_CWD;
   const timeoutMs = options.timeoutMs || DEFAULT_TIMEOUT_MS;
+  const signal = options.signal;
+
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      blocked: false,
+      command: normalizedCommand,
+      cwd,
+      exitCode: null,
+      output: "[command cancelled before start]"
+    };
+  }
 
   return new Promise((resolve) => {
     const child = spawn("zsh", ["-lc", normalizedCommand], {
       cwd,
-      env: process.env,
+      env: getShellEnvironment(),
       stdio: ["ignore", "pipe", "pipe"]
     });
 
     let output = "";
     let didTimeout = false;
+    let didAbort = false;
+
+    const abortCommand = () => {
+      didAbort = true;
+      child.kill("SIGTERM");
+    };
+
+    signal?.addEventListener("abort", abortCommand, { once: true });
 
     const timer = setTimeout(() => {
       didTimeout = true;
@@ -94,6 +116,7 @@ export async function runShellCommand(command, options = {}) {
 
     child.on("error", (error) => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", abortCommand);
       resolve({
         ok: false,
         blocked: false,
@@ -106,18 +129,72 @@ export async function runShellCommand(command, options = {}) {
 
     child.on("close", (exitCode) => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", abortCommand);
       resolve({
-        ok: !didTimeout && exitCode === 0,
+        ok: !didTimeout && !didAbort && exitCode === 0,
         blocked: false,
         command: normalizedCommand,
         cwd,
         exitCode,
-        output: didTimeout
-          ? appendOutput(output, `\n[terminated after ${timeoutMs}ms]`)
-          : output.trim() || "[no output]"
+        output: didAbort
+          ? appendOutput(output, "\n[cancelled]")
+          : didTimeout
+            ? appendOutput(output, `\n[terminated after ${timeoutMs}ms]`)
+            : output.trim() || "[no output]"
       });
     });
   });
+}
+
+export async function runShellTool(input = {}, context = {}) {
+  const workspaceCommand = normalizeWorkspaceReferences(
+    typeof input.command === "string" ? input.command : ""
+  );
+  const target = resolveWorkspacePath(input.cwd || ".");
+
+  if (!target.ok) {
+    return {
+      ok: false,
+      blocked: true,
+      command: workspaceCommand,
+      cwd: WORKSPACE_ROOT,
+      exitCode: null,
+      output: target.reason
+    };
+  }
+
+  const command = normalizeWorkingDirectoryReferences(
+    workspaceCommand,
+    target.path
+  );
+
+  return runShellCommand(command, {
+    cwd: target.path,
+    signal: context.signal
+  });
+}
+
+function normalizeWorkspaceReferences(command) {
+  return String(command || "").split(WORKSPACE_ROOT).join(".");
+}
+
+function normalizeWorkingDirectoryReferences(command, cwd) {
+  const relativeCwd = path.relative(WORKSPACE_ROOT, cwd);
+
+  if (!relativeCwd || relativeCwd.startsWith("..") || path.isAbsolute(relativeCwd)) {
+    return command;
+  }
+
+  return String(command || "")
+    .split(`${relativeCwd.split(path.sep).join("/")}/`)
+    .join("");
+}
+
+export function getShellEnvironment() {
+  return {
+    ...process.env,
+    PATH: DEFAULT_PATH
+  };
 }
 
 export function validateShellCommand(command) {
@@ -153,11 +230,14 @@ export function getShellToolInfo() {
   return {
     name: "shell",
     description:
-      "Run a zsh command on this Mac from the user's home directory. It can use installed tools and install user-space tools. Some catastrophic commands are blocked by the server.",
+      "Run a zsh command on this Mac from the current workspace. It can use installed tools and install user-space tools. Some catastrophic commands are blocked by the server.",
     inputSchema: {
       type: "object",
       properties: {
         command: {
+          type: "string"
+        },
+        cwd: {
           type: "string"
         },
         reason: {
@@ -191,4 +271,25 @@ function parsePositiveInteger(value) {
   }
 
   return number;
+}
+
+function buildShellPath(value) {
+  const home = process.env.HOME || "";
+  const entries = [
+    value,
+    home ? `${home}/.local/bin` : "",
+    home ? `${home}/.cargo/bin` : "",
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+    "/usr/local/sbin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin"
+  ]
+    .flatMap((entry) => String(entry || "").split(":"))
+    .filter(Boolean);
+
+  return Array.from(new Set(entries)).join(":");
 }
