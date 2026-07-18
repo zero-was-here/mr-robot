@@ -76,8 +76,17 @@ short shell command.
 ### Ollama adapter
 
 `server/ollamaClient.js` translates the server's request into Ollama's
-`/api/chat` format. It supports streamed assistant tokens, native Ollama
-`tool_calls`, final timing/token statistics, and `AbortSignal` cancellation.
+`/api/chat` format. It supports streamed assistant tokens, private thinking,
+native Ollama `tool_calls`, JSON-schema output constraints, final timing/token
+statistics, and `AbortSignal` cancellation. Streamed tool-call fragments are
+merged before dispatch, and accumulated thinking is returned only to the model
+on the next turn rather than exposed in the UI.
+
+`tools/setup-agent-model.js` creates `mr-robot-agent:latest` from the existing
+Qwythos weights. It replaces the base model's embedded SYSTEM instructions,
+keeps tool/thinking capabilities, and sets stable agent parameters. The base
+tokenizer template still injects vendor identity text, so deterministic response
+sanitization remains part of the server boundary.
 
 ### Tool registry
 
@@ -97,6 +106,12 @@ The public fields become Ollama function definitions. The private handler runs
 inside Node.js. Results are normalized into a compact observation for the model
 and a richer event for the UI.
 
+The full registry contains 26 tools, but each turn receives a task-relevant
+subset. Conversational requests receive no tools, non-trivial action tasks see
+only `update_plan` until a plan exists, coding tasks receive the core workspace
+set, and browser/network tools are added only when the contract calls for them.
+This reduces schema noise for a small local model.
+
 ## Request lifecycle
 
 ### 1. Browser submission
@@ -111,9 +126,16 @@ The server enforces the request size, accepts valid `user` and `assistant`
 messages, applies the server-controlled persona, and normalizes model options.
 The frontend does not need to know the hidden system prompt or tool schemas.
 
+The server derives a deterministic task contract from the latest user goal. It
+records whether the request is an action, the exact target root or file,
+required package/README/tests, dependency constraints, sample execution,
+research requirements, fresh post-mutation verification, and browser evidence.
+The contract is included in every model decision and is also enforced outside
+the model.
+
 ### 3. Initial decision
 
-The server sends the current working context and all registered native tool
+The server sends the current working context and the task-relevant native tool
 definitions to Ollama. A response can contain:
 
 - a native tool call;
@@ -126,6 +148,11 @@ definitions to Ollama. A response can contain:
 For a valid tool call, the server emits a `tool` event with `status: running`,
 executes the handler, then emits a second `tool` event with the result. The
 result is appended to the model's working context as a tool observation.
+
+For shell calls, a leading `cd path && command` is normalized into the tool's
+effective `cwd`. This makes the recorded directory match the directory in which
+the command actually ran and prevents a passing parent-project test from being
+credited to a nested target.
 
 ### 5. Continue or verify
 
@@ -149,6 +176,12 @@ task, the supervisor looks for signals such as:
 - no dependency added to a dependency-free project;
 - no leaked Qwythos or Empero identity in generated artifacts.
 
+For explicit project roots, completion also performs a fresh filesystem
+inspection. It rejects nested wrapper manifests, missing top-level README files,
+missing test-script targets, dependency violations, and absent implementation
+or test files. A passing test counts only when it ran inside the target and
+after the latest structured edit or shell mutation.
+
 If evidence is incomplete, the completion is rejected as another observation
 and the loop continues with a concrete next action. Accepted evidence is
 formatted into the final assistant response.
@@ -158,6 +191,19 @@ formatted into the final assistant response.
 Local models frequently narrate instead of acting, repeat a harmless command,
 invent a tool name, or emit malformed JSON. The supervisor treats those as
 recoverable states.
+
+### Conversation checkpoints
+
+The browser assigns each chat a conversation ID. After every tool result, the
+server stores a compact checkpoint containing the current goal, latest plan,
+and bounded tool history. If the request is interrupted and the user sends a
+continuation such as `continue`, the same goal restores those checkpoints and
+emits a `resumed` activity event. New Chat and Clear Chat create a fresh ID.
+Accepted task completion marks its checkpoint inactive, so repeating the same
+goal starts clean instead of replaying completed evidence.
+
+Checkpoint state is in memory, not a database. It survives an HTTP interruption
+but not a Node.js restart, and it never includes the full visible trace.
 
 ### Repeated actions
 
@@ -194,8 +240,10 @@ three layers to stay within the model window:
 1. Tool results are reduced to compact structured history entries.
 2. Older messages and observations are summarized into working memory under
    `AGENT_CONTEXT_CHAR_BUDGET`.
-3. If Ollama still reports context overflow, the request is compacted again and
-   retried up to three times with an adaptive prompt/token budget.
+3. If Ollama still reports context overflow, the request is compacted again
+   with a progressively smaller adaptive prompt/token budget. Retries continue
+   while compaction produces a smaller prompt; a clear configuration error is
+   returned only when the prompt reaches a stable minimum that still cannot fit.
 
 `AGENT_NUM_CTX` is the requested Ollama context size, not a promise that the
 model actually supports it. Ollama or the model can impose a smaller maximum.
@@ -230,7 +278,17 @@ human escape hatch and aborts the current request.
 ## State model
 
 Conversation state lives in browser `localStorage`. Agent working memory,
-plans, browser sessions, and managed process records live in the Node.js
-process. Restarting the server clears runtime sessions and process handles.
+plans, resumable conversation checkpoints, browser sessions, and managed
+process records live in the Node.js process. Restarting the server clears
+runtime sessions, checkpoints, and process handles.
 There is no database, cross-device sync, user account system, or durable task
 queue in this version.
+
+## Ollama references
+
+The adapter and model setup follow Ollama's official documentation:
+
+- [Tool calling and multi-turn agent loops](https://docs.ollama.com/capabilities/tool-calling)
+- [Structured outputs with JSON Schema](https://docs.ollama.com/capabilities/structured-outputs)
+- [Create a model profile](https://docs.ollama.com/api/create)
+- [Context length configuration](https://docs.ollama.com/context-length)

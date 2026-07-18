@@ -10,9 +10,10 @@ system.
 | Guide | Purpose |
 | --- | --- |
 | [Architecture](ARCHITECTURE.md) | Components, request lifecycle, agent loop, memory, recovery, and completion supervision |
-| [Tool reference](TOOLS.md) | All 20 model-callable tools, their inputs, outputs, limits, and intended use |
+| [Tool reference](TOOLS.md) | All 26 model-callable tools, their inputs, outputs, limits, and intended use |
 | [HTTP API](API.md) | Health, model, and chat endpoints plus the NDJSON streaming protocol |
 | [Operations](OPERATIONS.md) | Installation, startup, configuration, troubleshooting, and routine maintenance |
+| [Evaluation](EVALUATION.md) | Baseline failures, deterministic coverage, real-model cases, pass criteria, and extension guidance |
 | [Security](SECURITY.md) | Trust model, workspace boundary, command restrictions, network exposure, and deployment guidance |
 | [Development](DEVELOPMENT.md) | Repository layout, test strategy, adding tools, changing the UI, and release checklist |
 
@@ -35,8 +36,8 @@ but is not copied into the user's persisted conversation history.
 - macOS
 - Node.js 18 or newer
 - Ollama reachable over HTTP
-- A locally installed chat model; the default is
-  `mikemikeok/Qwythos-9B-Uncensored:latest`
+- The Qwythos base weights plus the `mr-robot-agent:latest` profile created by
+  `npm run setup:model`
 - Google Chrome for browser automation
 
 The code is small enough to understand end to end and deliberately avoids a

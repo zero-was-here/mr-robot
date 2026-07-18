@@ -147,31 +147,84 @@ export async function runShellCommand(command, options = {}) {
 }
 
 export async function runShellTool(input = {}, context = {}) {
-  const workspaceCommand = normalizeWorkspaceReferences(
+  const invocation = resolveShellInvocation(input);
+
+  if (!invocation.ok) {
+    return {
+      ok: false,
+      blocked: Boolean(invocation.blocked),
+      command: invocation.command,
+      cwd: invocation.cwd,
+      exitCode: null,
+      output: invocation.reason
+    };
+  }
+
+  return runShellCommand(invocation.command, {
+    cwd: invocation.cwd,
+    signal: context.signal
+  });
+}
+
+export function resolveShellInvocation(input = {}) {
+  let command = normalizeWorkspaceReferences(
     typeof input.command === "string" ? input.command : ""
-  );
-  const target = resolveWorkspacePath(input.cwd || ".");
+  ).trim();
+  let target = resolveWorkspacePath(input.cwd || ".");
 
   if (!target.ok) {
     return {
       ok: false,
       blocked: true,
-      command: workspaceCommand,
+      command,
       cwd: WORKSPACE_ROOT,
-      exitCode: null,
-      output: target.reason
+      reason: target.reason
     };
   }
 
-  const command = normalizeWorkingDirectoryReferences(
-    workspaceCommand,
-    target.path
-  );
+  if (/^cd(?:\s+[^;&]+)?\s*$/i.test(command)) {
+    return {
+      ok: false,
+      blocked: false,
+      command,
+      cwd: target.path,
+      reason: "a standalone cd does not persist; pass the desired directory in the shell cwd field"
+    };
+  }
 
-  return runShellCommand(command, {
+  for (let depth = 0; depth < 4; depth += 1) {
+    const leadingCd = parseLeadingCd(command);
+
+    if (!leadingCd) {
+      break;
+    }
+
+    const cdPath = resolveCdPath(leadingCd.path, target.path);
+    const nextTarget = resolveWorkspacePath(cdPath);
+
+    if (!nextTarget.ok) {
+      return {
+        ok: false,
+        blocked: true,
+        command,
+        cwd: target.path,
+        reason: nextTarget.reason
+      };
+    }
+
+    target = nextTarget;
+    command = leadingCd.command.trim();
+  }
+
+  command = normalizeWorkingDirectoryReferences(command, target.path).trim();
+
+  return {
+    ok: true,
+    blocked: false,
+    command,
     cwd: target.path,
-    signal: context.signal
-  });
+    relativeCwd: target.relativePath
+  };
 }
 
 function normalizeWorkspaceReferences(command) {
@@ -188,6 +241,48 @@ function normalizeWorkingDirectoryReferences(command, cwd) {
   return String(command || "")
     .split(`${relativeCwd.split(path.sep).join("/")}/`)
     .join("");
+}
+
+function parseLeadingCd(command) {
+  const match = /^cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&]+))\s*&&\s*([\s\S]+)$/i.exec(
+    String(command || "").trim()
+  );
+
+  if (!match) {
+    return null;
+  }
+
+  return {
+    path: match[1] || match[2] || match[3],
+    command: match[4]
+  };
+}
+
+function resolveCdPath(cdPath, currentCwd) {
+  const value = String(cdPath || "").trim();
+
+  if (value === "~" || value.startsWith("~/")) {
+    return path.resolve(process.env.HOME || WORKSPACE_ROOT, value.slice(2));
+  }
+
+  if (path.isAbsolute(value) || value === "." || value.startsWith("./") || value.startsWith("../")) {
+    return path.resolve(currentCwd, value);
+  }
+
+  const workspaceCandidate = path.resolve(WORKSPACE_ROOT, value);
+  const currentRelative = path.relative(WORKSPACE_ROOT, currentCwd);
+  const currentRootSegment = currentRelative.split(path.sep).filter(Boolean)[0];
+  const requestedRootSegment = value.split(/[\\/]/).filter(Boolean)[0];
+
+  if (
+    currentCwd === WORKSPACE_ROOT ||
+    workspaceCandidate === currentCwd ||
+    (currentRootSegment && requestedRootSegment === currentRootSegment)
+  ) {
+    return workspaceCandidate;
+  }
+
+  return path.resolve(currentCwd, value);
 }
 
 export function getShellEnvironment() {

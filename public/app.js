@@ -27,6 +27,7 @@ const state = {
   abortController: null,
   activityIndex: 0,
   activityTimer: null,
+  conversationId: createConversationId(),
   messages: []
 };
 
@@ -51,6 +52,7 @@ elements.messageInput.addEventListener("keydown", (event) => {
 
 elements.clearChat.addEventListener("click", () => {
   state.messages = [];
+  state.conversationId = createConversationId();
   saveState();
   renderMessages();
   elements.messageInput.focus();
@@ -58,6 +60,7 @@ elements.clearChat.addEventListener("click", () => {
 
 elements.newChat.addEventListener("click", () => {
   state.messages = [];
+  state.conversationId = createConversationId();
   elements.messageInput.value = "";
   autoSizeComposer();
   saveState();
@@ -128,6 +131,7 @@ async function sendMessage() {
       },
       signal: state.abortController.signal,
       body: JSON.stringify({
+        conversationId: state.conversationId,
         messages: buildPromptMessages()
       })
     });
@@ -387,16 +391,24 @@ function renderLoadingAnimation(body) {
 
 function formatToolEvent(event) {
   const label = event.name || "tool";
+  const meta = [
+    Number.isInteger(event.step) ? `step ${event.step}` : "",
+    Number.isFinite(event.elapsedMs) ? formatElapsed(event.elapsedMs) : ""
+  ]
+    .filter(Boolean)
+    .join(" | ");
   const target = event.command
     ? `$ ${event.command}`
     : event.path
       ? `path: ${event.path}`
       : "";
+  const location = event.cwd ? `cwd: ${event.cwd}` : "";
 
   if (event.status === "running") {
     return `${[
-      `[${label}] ${event.reason || "running"}`,
-      target
+      `[${label}] ${event.reason || "running"}${meta ? ` | ${meta}` : ""}`,
+      target,
+      location
     ]
       .filter(Boolean)
       .join("\n")}\n\n`;
@@ -406,6 +418,7 @@ function formatToolEvent(event) {
     return `${[
       `[${label}] blocked`,
       target,
+      location,
       event.output || "[blocked]"
     ]
       .filter(Boolean)
@@ -416,6 +429,7 @@ function formatToolEvent(event) {
     return `${[
       `[${label}] failed`,
       target,
+      location,
       event.output || "[failed without output]"
     ]
       .filter(Boolean)
@@ -423,12 +437,20 @@ function formatToolEvent(event) {
   }
 
   return `${[
-    `[${label}] ${event.exitCode === undefined ? "done" : `exit ${event.exitCode ?? "?"}`}`,
-    event.path && !event.command ? `path: ${event.path}` : "",
+    `[${label}] ${event.exitCode === undefined ? "done" : `exit ${event.exitCode ?? "?"}`}${meta ? ` | ${meta}` : ""}`,
+    target,
+    location,
     event.output ? event.output : "[no output]"
   ]
     .filter(Boolean)
     .join("\n")}\n\n`;
+}
+
+function formatElapsed(milliseconds) {
+  const totalSeconds = Math.max(0, Math.round(milliseconds / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = String(totalSeconds % 60).padStart(2, "0");
+  return minutes ? `${minutes}:${seconds}` : `${totalSeconds}s`;
 }
 
 function formatAgentEvent(event) {
@@ -454,6 +476,10 @@ function loadState() {
           : []
       }));
     }
+
+    if (typeof saved.conversationId === "string" && saved.conversationId) {
+      state.conversationId = saved.conversationId;
+    }
   } catch {
     state.messages = [];
   }
@@ -463,9 +489,18 @@ function saveState() {
   localStorage.setItem(
     storageKey,
     JSON.stringify({
+      conversationId: state.conversationId,
       messages: state.messages
     })
   );
+}
+
+function createConversationId() {
+  if (globalThis.crypto?.randomUUID) {
+    return globalThis.crypto.randomUUID();
+  }
+
+  return `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
 function setStreaming(isStreaming) {

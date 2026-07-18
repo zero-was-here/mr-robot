@@ -21,14 +21,15 @@ ollama list
 ollama serve
 ```
 
-The default model is:
+The downloaded base model is:
 
 ```text
 mikemikeok/Qwythos-9B-Uncensored:latest
 ```
 
 If it is absent, install it through the normal Ollama model command before
-starting Mr Robot. A different local model can be selected with `MODEL`.
+starting Mr Robot. The project creates a lightweight `mr-robot-agent:latest`
+profile from those same weights; it does not duplicate the GGUF data.
 
 ### Chrome
 
@@ -54,6 +55,16 @@ npm install
 `package-lock.json` pins the resolved dependency graph. Commit lockfile changes
 when dependencies are intentionally updated.
 
+With Ollama running, create or refresh the agent profile:
+
+```bash
+npm run setup:model
+```
+
+This replaces the base model's embedded SYSTEM instructions, enables its
+thinking/tool behavior for the agent loop, and sets the configured context.
+Run it again after changing `BASE_MODEL`, `AGENT_MODEL`, or `AGENT_NUM_CTX`.
+
 The application reads environment variables from the process. It does not load
 a `.env` file automatically. You can export variables in the terminal, prefix
 the start command, or add a dotenv loader as a future extension.
@@ -77,7 +88,7 @@ Expected startup output resembles:
 ```text
 Local AI chat running at http://127.0.0.1:5173
 Ollama host: http://127.0.0.1:11434
-Default model: mikemikeok/Qwythos-9B-Uncensored:latest
+Default model: mr-robot-agent:latest
 ```
 
 Open the exact URL printed in the terminal.
@@ -107,7 +118,9 @@ lsof -nP -iTCP:5173 -sTCP:LISTEN
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `MODEL` | `mikemikeok/Qwythos-9B-Uncensored:latest` | Ollama model used when the request has no override |
+| `MODEL` | `mr-robot-agent:latest` | Ollama model used when the request has no override |
+| `BASE_MODEL` | `mikemikeok/Qwythos-9B-Uncensored:latest` | Existing weights used by `npm run setup:model` |
+| `AGENT_MODEL` | `mr-robot-agent:latest` | Profile name created by `npm run setup:model` |
 | `OLLAMA_HOST` | `http://127.0.0.1:11434` | Ollama HTTP origin |
 | `HOST` | `127.0.0.1` | Mr Robot HTTP bind address |
 | `PORT` | auto from `5173` | Fixed port when set; otherwise automatic selection |
@@ -124,6 +137,7 @@ lsof -nP -iTCP:5173 -sTCP:LISTEN
 | `AGENT_DECISION_MAX_TOKENS` | `900` | Output budget for normal model decisions |
 | `AGENT_REPAIR_MAX_TOKENS` | `1600` | Larger output budget for malformed-call repair and file content |
 | `AGENT_CHECK_MAX_TOKENS` | `300` | Output budget for hidden continuation/completion checks |
+| `AGENT_THINK` | enabled | Set to `0` to disable private Ollama thinking on agent decisions |
 
 The actual context limit is controlled by the Ollama model and runtime. Setting
 `AGENT_NUM_CTX` above a model's supported maximum does not enlarge that model.
@@ -219,6 +233,37 @@ The browser test starts a local fixture and launches headless Chrome. It writes
 temporary test artifacts under the ignored `scratch/` directory and cleans up
 its browser session.
 
+## Real-model evaluations
+
+With Ollama and Mr Robot running in separate terminals, execute both repeatable
+agent cases:
+
+```bash
+npm run eval:agent
+```
+
+The `coding-cli` case asks the model to plan, create a multi-file CLI, test it,
+repair failures, and run a sample. The `repair-js` case supplies an existing
+failing project and requires the implementation to be fixed without weakening
+the test. After the agent finishes, the evaluator independently inspects the
+filesystem, reruns `npm test` in the exact root, and validates the CLI sample.
+The CLI evaluator also rejects nested package wrappers, checks README usage,
+requires four explicit test cases, rejects extra JSON keys, and independently
+executes empty, trailing-newline, whitespace, Unicode, and representative sample
+inputs. The repair evaluator verifies the implementation itself, so weakening a
+test cannot produce a passing evaluation.
+
+Run one case:
+
+```bash
+npm run eval:agent -- --case coding-cli
+npm run eval:agent -- --case repair-js
+```
+
+There is no overall evaluator timeout by default. Set `EVAL_TIMEOUT_MS` only
+when a bounded CI job needs one. Generated fixtures live under ignored
+`scratch/evals/` paths.
+
 ## Troubleshooting
 
 ### `EADDRINUSE`
@@ -240,7 +285,16 @@ tokens arrive.
 ### Model not found
 
 Compare `MODEL` with the exact name from `ollama list`. Ollama tags, including
-`:latest`, are part of the model identifier.
+`:latest`, are part of the model identifier. If the base model exists but
+`mr-robot-agent:latest` does not, run `npm run setup:model` while Ollama is
+running.
+
+### An interrupted task forgot its progress
+
+Compact checkpoints are held in the Node.js process and keyed by the browser's
+conversation ID. Type `continue` in the same chat to resume after a stopped HTTP
+request. A server restart, New Chat, or Clear Chat intentionally starts without
+those checkpoints, so the agent must re-inspect the filesystem.
 
 ### Context-size error
 

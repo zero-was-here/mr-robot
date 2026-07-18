@@ -73,6 +73,36 @@ export function getFileToolInfos() {
         required: ["path", "content"]
       },
       handler: writeFile
+    },
+    {
+      name: "move_path",
+      description:
+        "Move or rename one workspace file or directory. Use this to correct a misplaced generated artifact without recreating it.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          source: { type: "string" },
+          destination: { type: "string" },
+          overwrite: { type: "boolean" }
+        },
+        required: ["source", "destination"],
+        additionalProperties: false
+      },
+      handler: movePath
+    },
+    {
+      name: "delete_file",
+      description:
+        "Delete one workspace file or symbolic link. Directories and .git metadata are never deleted by this tool.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: { type: "string" }
+        },
+        required: ["path"],
+        additionalProperties: false
+      },
+      handler: deleteFile
     }
   ];
 }
@@ -235,6 +265,113 @@ async function writeFile(input = {}) {
   }
 }
 
+async function movePath(input = {}) {
+  const source = resolveWorkspacePath(input.source);
+  const destination = resolveWorkspacePath(input.destination);
+
+  if (!source.ok || !destination.ok) {
+    return blockedToolResult(
+      "move_path",
+      source.ok ? destination.reason : source.reason,
+      { path: input.source || "" }
+    );
+  }
+
+  if (isProtectedPath(source.relativePath) || isProtectedPath(destination.relativePath)) {
+    return blockedToolResult("move_path", "workspace root and .git paths are protected", {
+      path: source.relativePath
+    });
+  }
+
+  try {
+    const sourceStat = await fs.lstat(source.path);
+
+    try {
+      const destinationStat = await fs.lstat(destination.path);
+
+      if (!input.overwrite) {
+        return failedToolResult("move_path", "destination already exists", {
+          path: destination.relativePath
+        });
+      }
+
+      if (destinationStat.isDirectory()) {
+        return failedToolResult("move_path", "refusing to overwrite a directory", {
+          path: destination.relativePath
+        });
+      }
+
+      await fs.unlink(destination.path);
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+        throw error;
+      }
+    }
+
+    await fs.mkdir(path.dirname(destination.path), { recursive: true });
+    await fs.rename(source.path, destination.path);
+
+    return {
+      ok: true,
+      blocked: false,
+      tool: "move_path",
+      path: destination.relativePath,
+      source: source.relativePath,
+      cwd: WORKSPACE_ROOT,
+      output: `moved ${source.relativePath} to ${destination.relativePath}${
+        sourceStat.isDirectory() ? " (directory)" : ""
+      }`
+    };
+  } catch (error) {
+    return failedToolResult("move_path", error.message, {
+      path: source.relativePath
+    });
+  }
+}
+
+async function deleteFile(input = {}) {
+  const target = resolveWorkspacePath(input.path);
+
+  if (!target.ok) {
+    return blockedToolResult("delete_file", target.reason, {
+      path: input.path || ""
+    });
+  }
+
+  if (isProtectedPath(target.relativePath)) {
+    return blockedToolResult("delete_file", "workspace root and .git paths are protected", {
+      path: target.relativePath
+    });
+  }
+
+  try {
+    const stat = await fs.lstat(target.path);
+
+    if (stat.isDirectory()) {
+      return failedToolResult(
+        "delete_file",
+        "path is a directory; only individual files and symbolic links can be deleted",
+        { path: target.relativePath }
+      );
+    }
+
+    await fs.unlink(target.path);
+
+    return {
+      ok: true,
+      blocked: false,
+      tool: "delete_file",
+      path: target.relativePath,
+      cwd: WORKSPACE_ROOT,
+      output: `deleted ${target.relativePath}`
+    };
+  } catch (error) {
+    return failedToolResult("delete_file", error.message, {
+      path: target.relativePath
+    });
+  }
+}
+
 async function walkDirectory(dirPath, depth, lines, shouldContinue, prefix = "") {
   if (!shouldContinue()) {
     return;
@@ -285,6 +422,11 @@ function blockedToolResult(tool, output, extra = {}) {
     output,
     ...extra
   };
+}
+
+function isProtectedPath(relativePath) {
+  const normalized = String(relativePath || "").split(path.sep).join("/");
+  return normalized === "." || normalized === ".git" || normalized.startsWith(".git/");
 }
 
 function failedToolResult(tool, output, extra = {}) {

@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "node server/index.js",
     "start": "node server/index.js",
-    "check": "node --check server/index.js && node --check server/ollamaClient.js && node --check server/agent/toolRegistry.js && node --check server/agent/shellTool.js && node --check server/agent/fileTools.js && node --check server/agent/codeTools.js && node --check server/agent/processTools.js && node --check server/agent/browserTools.js && node --check server/agent/taskTools.js && node --check server/agent/systemPrompt.js && node --check server/agent/webTools.js && node --check server/agent/webAssessmentTools.js && node --check server/agent/workspace.js && node --check public/app.js",
+    "setup:model": "node tools/setup-agent-model.js",
+    "eval:agent": "node tools/eval-agent.js",
+    "check": "node --check server/index.js && node --check server/ollamaClient.js && node --check server/agent/toolRegistry.js && node --check server/agent/shellTool.js && node --check server/agent/fileTools.js && node --check server/agent/codeTools.js && node --check server/agent/processTools.js && node --check server/agent/projectTools.js && node --check server/agent/taskPolicy.js && node --check server/agent/modelProfile.js && node --check server/agent/browserTools.js && node --check server/agent/taskTools.js && node --check server/agent/systemPrompt.js && node --check server/agent/webTools.js && node --check server/agent/webAssessmentTools.js && node --check server/agent/webResearchTools.js && node --check server/agent/workspace.js && node --check tools/setup-agent-model.js && node --check tools/eval-agent.js && node --check public/app.js && node --check tests/agentLoop.test.js && node --check tests/agentRuntime.test.js && node --check tests/agentTools.test.js && node --check tests/browserTools.test.js && node --check tests/ollamaClient.test.js && node --check tests/webResearchTools.test.js",
     "test": "node --test tests/*.test.js"
   },
   "engines": {

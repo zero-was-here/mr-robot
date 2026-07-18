@@ -24,6 +24,8 @@ export async function* streamOllamaChat({
   messages,
   options = {},
   tools,
+  format,
+  think,
   signal
 }) {
   const response = await fetch(`${OLLAMA_HOST}/api/chat`, {
@@ -36,6 +38,8 @@ export async function* streamOllamaChat({
       messages,
       options,
       ...(Array.isArray(tools) && tools.length ? { tools } : {}),
+      ...(format ? { format } : {}),
+      ...(typeof think === "boolean" ? { think } : {}),
       stream: true
     }),
     signal
@@ -79,6 +83,13 @@ export async function* streamOllamaChat({
         };
       }
 
+      if (payload.message?.thinking) {
+        yield {
+          type: "thinking",
+          content: payload.message.thinking
+        };
+      }
+
       if (Array.isArray(payload.message?.tool_calls)) {
         yield {
           type: "tool_calls",
@@ -93,7 +104,8 @@ export async function* streamOllamaChat({
             totalDuration: payload.total_duration,
             loadDuration: payload.load_duration,
             promptEvalCount: payload.prompt_eval_count,
-            evalCount: payload.eval_count
+            evalCount: payload.eval_count,
+            doneReason: payload.done_reason
           }
         };
       }

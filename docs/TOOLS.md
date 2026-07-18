@@ -1,8 +1,9 @@
 # Tool Reference
 
-Mr Robot registers 20 tools. Their public definitions are returned by
-`GET /api/health` and sent to Ollama as native function schemas on every agent
-decision. This document describes the current implementation, including limits
+Mr Robot registers 26 tools. Their public definitions are returned by
+`GET /api/health`. The task router sends a relevant subset to Ollama on each
+decision, with only `update_plan` available until a required initial plan
+exists. This document describes the current implementation, including limits
 that are not visible in the JSON schema.
 
 ## Result contract
@@ -27,13 +28,16 @@ model is expected to inspect it, change its approach, and continue.
 ## Choosing between tools
 
 - Use `list_files`, `search_files`, and `read_file` to understand existing code.
-- Use `edit_file` for a focused change and `write_file` for new or fully
-  replaced files.
+- Use `edit_file` for one focused change, `apply_patch` for multiple atomic
+  changes in one file, and `write_file` for new or fully replaced files.
+- Use `move_path` to correct a misplaced artifact and `delete_file` for one
+  obsolete file.
 - Use `shell` for short commands that should exit.
 - Use `start_process` for servers, watchers, REPLs, and commands that remain
   alive.
 - Use `check_web_app` for deterministic static checks and browser tools for real
   rendering and interaction.
+- Use `inspect_project` after project edits and before command verification.
 - Use `update_plan` for a broad task and `complete_task` only after verification.
 
 ## Workspace and code tools
@@ -103,6 +107,35 @@ Content is limited by `AGENT_MAX_WRITE_CHARS`, default 300,000 characters. This
 tool is suitable for generated files; `edit_file` is safer for a small change
 to an existing file.
 
+### `move_path`
+
+Moves or renames one workspace file or directory.
+
+```json
+{
+  "source": "scratch/app/nested/package.json",
+  "destination": "scratch/app/package.json",
+  "overwrite": false
+}
+```
+
+The source and destination must remain inside the workspace. Parent directories
+for the destination are created automatically. Existing destinations are not
+replaced unless `overwrite` is true, and a directory destination is never
+overwritten. The workspace root and `.git` metadata are protected.
+
+### `delete_file`
+
+Deletes one workspace file or symbolic link.
+
+```json
+{ "path": "scratch/app/obsolete.js" }
+```
+
+This tool does not delete directories and cannot touch the workspace root or
+`.git`. It gives the agent a structured cleanup route without requiring a shell
+deletion command.
+
 ### `search_files`
 
 Recursively searches workspace text and returns `path:line: content` matches.
@@ -152,6 +185,25 @@ Without `replace_all`, the old text must appear exactly once. Zero matches or
 multiple matches return a failure so the model must read a narrower region and
 make an unambiguous edit.
 
+### `apply_patch`
+
+Applies between 1 and 20 exact replacements to one existing file atomically.
+
+```json
+{
+  "path": "src/config.js",
+  "edits": [
+    { "old_text": "const port = 3000;", "new_text": "const port = 5173;" },
+    { "old_text": "const debug = true;", "new_text": "const debug = false;" }
+  ]
+}
+```
+
+Each edit can set `replace_all: true`; otherwise its old text must be unique at
+the moment that edit is applied. All edits are evaluated in order in memory.
+If any edit is missing or ambiguous, the file is left unchanged. A successful
+patch is treated as a project mutation, so earlier test evidence becomes stale.
+
 ## Command and process tools
 
 ### `shell`
@@ -169,7 +221,9 @@ Runs one short command under `zsh -lc`.
 
 Each invocation is independent. A previous `cd`, shell variable, or activated
 environment does not persist, so the call must provide `cwd` or a complete
-command. The default timeout is 120 seconds and output is retained up to 32,000
+command. A leading `cd path && command` is converted into the recorded effective
+`cwd`; a standalone `cd` is rejected because it cannot affect the next call.
+The default timeout is 120 seconds and output is retained up to 32,000
 characters. The environment extends `PATH` with common Homebrew, local binary,
 and Cargo locations.
 
@@ -224,6 +278,23 @@ Stops a managed process by ID.
 This is the cleanup path for dev servers and other background commands. The
 browser request's Stop button does not automatically erase every managed
 background process record.
+
+## Project verification
+
+### `inspect_project`
+
+Inspects an exact project root directly from the filesystem without executing
+project code.
+
+```json
+{ "path": "scratch/text-stats" }
+```
+
+It returns a bounded file inventory, implementation and test files, parsed
+package scripts, and structural issues. It detects invalid package JSON,
+missing test-script targets, placeholder test scripts, and script paths outside
+the project. The completion supervisor performs a stricter contract-aware form
+of the same inspection before accepting a project task.
 
 ## Browser and web-app tools
 
@@ -347,6 +418,31 @@ Collects first-pass evidence for one authorized host or URL.
 The probe combines DNS resolution, HTTP and HTTPS reachability, response
 headers, and checks for `robots.txt` and `sitemap.xml`. It is reconnaissance for
 a report, not a complete vulnerability scanner or proof of security.
+
+### `web_search`
+
+Searches the public web and returns up to 10 source titles, URLs, and snippets.
+
+```json
+{ "query": "Node.js test runner documentation", "max_results": 5 }
+```
+
+Search responses are capped before parsing and each request has a 20-second
+deadline. The agent should select relevant results and call `web_fetch` instead
+of treating a search snippet as complete evidence.
+
+### `web_fetch`
+
+Fetches one HTTP(S) page and extracts readable text.
+
+```json
+{ "url": "https://nodejs.org/api/test.html", "max_chars": 12000 }
+```
+
+The result includes status, final URL, title, content type, and text. Downloads
+are capped at 240,000 characters and returned readable text is limited to
+30,000 characters. Script, style, template, SVG, and comment content is removed
+from HTML. URLs containing credentials and non-HTTP protocols are rejected.
 
 ## Planning and completion tools
 

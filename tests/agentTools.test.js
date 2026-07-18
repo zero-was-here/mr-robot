@@ -48,6 +48,34 @@ test("file tools write, append, and read focused line ranges", async () => {
   assert.doesNotMatch(readResult.output, /1: alpha/);
 });
 
+test("file tools move generated paths and delete only individual files", async () => {
+  const tools = getFileToolInfos();
+  const movePath = getHandler(tools, "move_path");
+  const deleteFile = getHandler(tools, "delete_file");
+  const sourcePath = `${testDirectory}/misplaced.txt`;
+  const destinationPath = `${testDirectory}/nested/correct.txt`;
+  await fs.writeFile(path.resolve(sourcePath), "move-me\n", "utf8");
+
+  const moved = await movePath({
+    source: sourcePath,
+    destination: destinationPath
+  });
+  assert.equal(moved.ok, true);
+  assert.equal(await fs.readFile(path.resolve(destinationPath), "utf8"), "move-me\n");
+  await assert.rejects(fs.access(path.resolve(sourcePath)));
+
+  const deleted = await deleteFile({ path: destinationPath });
+  assert.equal(deleted.ok, true);
+  await assert.rejects(fs.access(path.resolve(destinationPath)));
+
+  const directoryDelete = await deleteFile({ path: `${testDirectory}/nested` });
+  assert.equal(directoryDelete.ok, false);
+  assert.match(directoryDelete.output, /directory/);
+
+  const protectedDelete = await deleteFile({ path: ".git/config" });
+  assert.equal(protectedDelete.blocked, true);
+});
+
 test("code tools search content and reject ambiguous exact edits", async () => {
   const searchFiles = getHandler(getCodeToolInfos(), "search_files");
   const editFile = getHandler(getCodeToolInfos(), "edit_file");
@@ -82,6 +110,43 @@ test("code tools search content and reject ambiguous exact edits", async () => {
   });
   assert.equal(edited.ok, true);
   assert.match(await fs.readFile(path.resolve(filePath), "utf8"), /verified/);
+});
+
+test("apply_patch commits multiple edits atomically", async () => {
+  const applyPatch = getHandler(getCodeToolInfos(), "apply_patch");
+  const filePath = `${testDirectory}/atomic.js`;
+  await fs.writeFile(
+    path.resolve(filePath),
+    "const first = 'old';\nconst second = 'old';\n",
+    "utf8"
+  );
+
+  const applied = await applyPatch({
+    path: filePath,
+    edits: [
+      {
+        old_text: "const first = 'old';",
+        new_text: "const first = 'new';"
+      },
+      {
+        old_text: "const second = 'old';",
+        new_text: "const second = 'new';"
+      }
+    ]
+  });
+  assert.equal(applied.ok, true);
+  assert.match(await fs.readFile(path.resolve(filePath), "utf8"), /first = 'new'/);
+
+  const beforeFailure = await fs.readFile(path.resolve(filePath), "utf8");
+  const failed = await applyPatch({
+    path: filePath,
+    edits: [
+      { old_text: "const first = 'new';", new_text: "const first = 'changed';" },
+      { old_text: "missing text", new_text: "never written" }
+    ]
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(await fs.readFile(path.resolve(filePath), "utf8"), beforeFailure);
 });
 
 test("task tools enforce one active plan step and concrete completion evidence", async () => {

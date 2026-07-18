@@ -48,6 +48,35 @@ export function getCodeToolInfos() {
         required: ["path", "old_text", "new_text"]
       },
       handler: editFile
+    },
+    {
+      name: "apply_patch",
+      description:
+        "Apply 1 to 20 exact text replacements to one existing workspace file atomically. No change is written unless every edit matches as requested.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          edits: {
+            type: "array",
+            minItems: 1,
+            maxItems: 20,
+            items: {
+              type: "object",
+              properties: {
+                old_text: { type: "string" },
+                new_text: { type: "string" },
+                replace_all: { type: "boolean" }
+              },
+              required: ["old_text", "new_text"],
+              additionalProperties: false
+            }
+          }
+        },
+        required: ["path", "edits"],
+        additionalProperties: false
+      },
+      handler: applyPatch
     }
   ];
 }
@@ -236,6 +265,91 @@ async function editFile(input = {}) {
     };
   } catch (error) {
     return failed("edit_file", error.message, {
+      path: target.relativePath
+    });
+  }
+}
+
+async function applyPatch(input = {}) {
+  const target = resolveWorkspacePath(input.path);
+  const edits = Array.isArray(input.edits) ? input.edits : [];
+
+  if (!target.ok) {
+    return blocked("apply_patch", target.reason, {
+      path: input.path || ""
+    });
+  }
+
+  if (!edits.length || edits.length > 20) {
+    return failed("apply_patch", "edits must contain between 1 and 20 replacements", {
+      path: target.relativePath
+    });
+  }
+
+  try {
+    const stat = await fs.stat(target.path);
+
+    if (!stat.isFile()) {
+      return failed("apply_patch", "path is not a file", {
+        path: target.relativePath
+      });
+    }
+
+    const original = await fs.readFile(target.path, "utf8");
+    let content = original;
+    const summaries = [];
+
+    for (let index = 0; index < edits.length; index += 1) {
+      const edit = edits[index] || {};
+      const oldText = typeof edit.old_text === "string" ? edit.old_text : "";
+      const newText = typeof edit.new_text === "string" ? edit.new_text : "";
+
+      if (!oldText) {
+        return failed("apply_patch", `edit ${index + 1} old_text must not be empty`, {
+          path: target.relativePath
+        });
+      }
+
+      const occurrences = countOccurrences(content, oldText);
+
+      if (!occurrences) {
+        return failed("apply_patch", `edit ${index + 1} old_text was not found; file was not changed`, {
+          path: target.relativePath
+        });
+      }
+
+      if (!edit.replace_all && occurrences !== 1) {
+        return failed(
+          "apply_patch",
+          `edit ${index + 1} old_text matched ${occurrences} times; make it unique or set replace_all`,
+          { path: target.relativePath }
+        );
+      }
+
+      content = edit.replace_all
+        ? content.split(oldText).join(newText)
+        : content.replace(oldText, newText);
+      summaries.push(`edit ${index + 1}: ${edit.replace_all ? occurrences : 1} replacement(s)`);
+    }
+
+    if (content === original) {
+      return failed("apply_patch", "patch produced no content change", {
+        path: target.relativePath
+      });
+    }
+
+    await fs.writeFile(target.path, content, "utf8");
+
+    return {
+      ok: true,
+      blocked: false,
+      tool: "apply_patch",
+      path: target.relativePath,
+      cwd: WORKSPACE_ROOT,
+      output: [`applied ${edits.length} atomic edit(s) to ${target.relativePath}`, ...summaries].join("\n")
+    };
+  } catch (error) {
+    return failed("apply_patch", error.message, {
       path: target.relativePath
     });
   }

@@ -21,6 +21,12 @@ The application assumes:
 The model is not a security boundary. A system prompt can influence behavior,
 but deterministic server controls are what constrain tool execution.
 
+`npm run setup:model` creates a local profile that replaces the downloaded
+model's embedded SYSTEM instructions. It reuses the same weights and does not
+make the model trustworthy by itself. The server still validates paths,
+commands, artifacts, test provenance, and visible identity text outside the
+model.
+
 ## Network exposure
 
 The server binds to `127.0.0.1` by default and has no login, session
@@ -134,11 +140,18 @@ hosted model provider by this application. However:
 - browser and HTTP tools send requests to external targets;
 - shell programs may use their own network services or telemetry;
 - conversation history is stored unencrypted in browser `localStorage`;
-- terminal and process output is held in server memory during the run.
+- terminal and process output is held in server memory during the run;
+- compact plan and tool checkpoints are retained in server memory for the most
+  recent conversation IDs so an interrupted goal can resume.
 
 Do not put secrets in prompts. Keep credentials outside the workspace where
 possible. Use scoped test credentials, review shell commands, and rotate a
 credential if it appears in the activity trace or generated files.
+
+New Chat and Clear Chat create a new conversation ID, so the browser no longer
+resumes the previous task. The old in-memory entry remains only until it is
+evicted from the bounded 24-conversation cache or Node.js restarts. There is no
+encrypted durable checkpoint store in this version.
 
 ## Denial of service and resource use
 

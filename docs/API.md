@@ -16,7 +16,7 @@ Example response:
 ```json
 {
   "ok": true,
-  "model": "mikemikeok/Qwythos-9B-Uncensored:latest",
+  "model": "mr-robot-agent:latest",
   "ollamaHost": "http://127.0.0.1:11434",
   "host": "127.0.0.1",
   "port": 5173,
@@ -44,10 +44,10 @@ Example response:
 
 ```json
 {
-  "defaultModel": "mikemikeok/Qwythos-9B-Uncensored:latest",
+  "defaultModel": "mr-robot-agent:latest",
   "models": [
     {
-      "name": "mikemikeok/Qwythos-9B-Uncensored:latest",
+      "name": "mr-robot-agent:latest",
       "size": 6100000000,
       "modifiedAt": "2026-07-01T12:00:00Z",
       "details": {},
@@ -68,6 +68,7 @@ Starts one chat or autonomous agent run and streams newline-delimited JSON
 
 ```json
 {
+  "conversationId": "c85292b5-2a45-4bf1-96d8-0e9d674ca67e",
   "model": "optional-ollama-model-name",
   "messages": [
     { "role": "user", "content": "Create and test a small CLI" }
@@ -84,6 +85,7 @@ Fields:
 
 | Field | Required | Description |
 | --- | --- | --- |
+| `conversationId` | no | Stable 8-120 character ID used to resume compact tool checkpoints for the same goal. |
 | `messages` | yes | Ordered conversation messages. Empty content is discarded. |
 | `messages[].role` | yes | `user` or `assistant` for browser-originated history. |
 | `messages[].content` | yes | Plain-text message content. |
@@ -115,8 +117,8 @@ Reports orchestration state for the activity UI.
 }
 ```
 
-Common statuses include `workspace`, `planning`, `thinking`, `compacting`,
-`self-check`, `recovering`, and `verifying`. Treat status values as descriptive
+Common statuses include `workspace`, `scope`, `planning`, `thinking`,
+`resumed`, `self-check`, `recovering`, and `verifying`. Treat status values as descriptive
 rather than a closed protocol enum so new supervisor states remain compatible.
 
 ### `tool` event
@@ -150,9 +152,22 @@ Result event:
 ```
 
 Depending on the tool, an event can also contain `path`, `processId`,
-`artifact`, `plan`, `completion`, or `blocked`. The terminal states are
+`artifact`, `plan`, `completion`, `blocked`, `step`, or `elapsedMs`. The terminal states are
 typically `done`, `failed`, or `blocked`. Clients should render unknown fields
 gracefully.
+
+### Resuming a goal
+
+Send the same `conversationId` with the conversation history and a short user
+continuation such as `continue`. If the resolved goal matches the saved active
+goal, the server restores compact plan/tool checkpoints and emits an `agent`
+event with `status: resumed`. A different goal starts a clean tool history even
+when the conversation ID is reused.
+
+Accepted completion marks the checkpoint inactive, so submitting the same goal
+again starts a new run instead of replaying a finished one.
+
+Checkpoint memory is process-local and bounded. Restarting Node.js clears it.
 
 ### `token` event
 
@@ -217,6 +232,7 @@ const response = await fetch("http://127.0.0.1:5173/api/chat", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify({
+    conversationId: crypto.randomUUID(),
     messages: [{ role: "user", content: "Inspect this repository" }]
   })
 });

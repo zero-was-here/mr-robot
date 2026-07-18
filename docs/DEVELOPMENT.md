@@ -19,13 +19,24 @@
 |       |-- codeTools.js    Search and exact editing
 |       |-- shellTool.js    Short command execution and validation
 |       |-- processTools.js Long-running process sessions
+|       |-- projectTools.js Filesystem-backed project inspection
+|       |-- taskPolicy.js   Task contracts and evidence provenance
+|       |-- modelProfile.js Local Ollama agent-profile definition
 |       |-- browserTools.js Headless Chrome sessions
 |       |-- webTools.js     Static web-project checks
 |       |-- webAssessmentTools.js DNS and bounded HTTP evidence
+|       |-- webResearchTools.js Search and readable page extraction
 |       `-- taskTools.js    Plan and completion submissions
+|-- tools/
+|   |-- setup-agent-model.js Create the derived Ollama profile
+|   `-- eval-agent.js       End-to-end real-model evaluations
 |-- tests/
+|   |-- agentLoop.test.js
 |   |-- agentTools.test.js
-|   `-- browserTools.test.js
+|   |-- agentRuntime.test.js
+|   |-- browserTools.test.js
+|   |-- ollamaClient.test.js
+|   `-- webResearchTools.test.js
 |-- docs/                   Maintainer and operator references
 |-- package.json
 `-- package-lock.json
@@ -35,10 +46,11 @@
 
 1. Install dependencies with `npm install`.
 2. Start Ollama and confirm the configured model exists.
-3. Run `npm run check` before and after editing JavaScript.
-4. Run `npm test` for tool behavior.
-5. Start `npm run dev` and inspect the UI for end-to-end changes.
-6. Review `git diff --check` and the staged file list before committing.
+3. Run `npm run setup:model` to create the local agent profile.
+4. Run `npm run check` before and after editing JavaScript.
+5. Run `npm test` for deterministic behavior.
+6. Start `npm run dev` and run `npm run eval:agent` for real-model behavior.
+7. Inspect the UI and review `git diff --check` before committing.
 
 The project uses ES modules and Node's built-in test runner. There is no build
 step, transpiler, linter, or frontend framework.
@@ -152,6 +164,7 @@ identify which layer owns the behavior:
 
 - parsing/stream transport belongs in `ollamaClient.js`;
 - tool selection guidance belongs in `systemPrompt.js`;
+- task roots and evidence rules belong in `taskPolicy.js`;
 - deterministic execution belongs in a tool handler;
 - repeated/stalled recovery belongs in progress correction;
 - evidence requirements belong in completion supervision;
@@ -167,6 +180,15 @@ Preserve these invariants:
 6. Context compaction retains the user goal, active plan, recent errors, and
    verification evidence.
 7. Visible text passes through identity sanitization exactly once.
+8. Explicit task roots remain exact and parent-project checks never satisfy a
+   nested target.
+9. Passing tests and samples occur after the latest project mutation.
+10. Conversation checkpoints contain compact tool evidence, not the full UI
+    trace or private thinking.
+11. Research completion contains fetched source evidence, not search snippets
+    alone.
+12. Browser evidence and screenshot artifacts are newer than the code they
+    verify.
 
 When changing context behavior, test with a deliberately small Ollama context
 as well as the normal model size. Token estimates are approximate because the
@@ -177,6 +199,7 @@ server budgets characters while Ollama enforces model tokens.
 The UI is intentionally dependency-free. `public/app.js` owns:
 
 - local conversation persistence;
+- stable conversation IDs for interrupted-task resumption;
 - message rendering;
 - the NDJSON stream parser;
 - activity trace formatting and truncation;
@@ -204,12 +227,26 @@ JavaScript module. Add every new `.js` source file to this script.
 
 `tests/agentTools.test.js` covers:
 
-- file replace/append and ranged reads;
+- file replace/append, ranged reads, moves, and protected deletion;
 - source search and ambiguous-edit rejection;
 - plan validation and completion evidence requirements;
 - managed-process output;
 - explicit shell working directories;
 - shell cancellation.
+
+`tests/agentRuntime.test.js` covers task-root extraction, mandatory task
+contracts, nested wrapper rejection, missing npm test targets, test evidence
+after the latest edit, parent-project rejection, shell `cd` normalization, and
+the derived model SYSTEM definition.
+
+`tests/agentLoop.test.js` starts the real HTTP agent against a scripted local
+Ollama stand-in. It proves that premature completion is rejected, tools execute
+in sequence, exact-root artifacts are inspected, scoped checks pass, and the
+loop reaches verified completion without relying on model quality.
+
+`tests/ollamaClient.test.js` uses a mocked streamed response to verify thinking,
+native tool calls, structured-output schemas, and final statistics without
+requiring a running model.
 
 `tests/browserTools.test.js` launches a local fixture in real headless Chrome,
 fills and clicks elements, checks updated page state, writes a screenshot, and
@@ -217,8 +254,14 @@ closes the browser session.
 
 ### Manual acceptance
 
-Automated tests do not exercise a full model-dependent autonomous run. Before a
-release, use at least these prompts:
+Deterministic tests do not prove local-model autonomy. Run `npm run eval:agent`
+before a release. It creates fresh ignored fixtures, sends broad goals through
+the HTTP loop, then independently inspects artifacts, reruns project tests, and
+validates sample output. The built-in cases cover new project creation and
+repairing a failing existing project.
+
+Also use at least these manual prompts when changing browser or repository
+behavior:
 
 ```text
 Create a dependency-free Node.js CLI under scratch/release-cli. Add real tests
@@ -264,7 +307,7 @@ During acceptance, verify:
 2. Run `npm install` so the lockfile is current.
 3. Run `npm run check`.
 4. Run `npm test` with Chrome available.
-5. Run at least one model-dependent coding acceptance task.
+5. Run `npm run eval:agent` and require every case to pass.
 6. Start the server and check `/api/health`.
 7. Inspect the UI at desktop and mobile widths.
 8. Run `git diff --check`.

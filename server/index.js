@@ -17,11 +17,24 @@ import {
 import { getBrowserToolInfos } from "./agent/browserTools.js";
 import { getCodeToolInfos } from "./agent/codeTools.js";
 import { getFileToolInfos } from "./agent/fileTools.js";
+import { AGENT_MODEL } from "./agent/modelProfile.js";
 import { getProcessToolInfos } from "./agent/processTools.js";
+import { getProjectToolInfos } from "./agent/projectTools.js";
 import { getShellToolInfo, runShellTool } from "./agent/shellTool.js";
 import { buildSystemPrompt } from "./agent/systemPrompt.js";
+import {
+  buildTaskContract,
+  formatTaskContract,
+  getLatestProjectMutationIndex,
+  getLatestPlan,
+  hasVerifiedBrowserEvidence,
+  hasVerifiedProjectCheck,
+  hasVerifiedProjectTest,
+  inspectTaskArtifacts
+} from "./agent/taskPolicy.js";
 import { getTaskToolInfos } from "./agent/taskTools.js";
 import { getWebAssessmentToolInfos } from "./agent/webAssessmentTools.js";
+import { getWebResearchToolInfos } from "./agent/webResearchTools.js";
 import { getWebToolInfos } from "./agent/webTools.js";
 import { WORKSPACE_ROOT } from "./agent/workspace.js";
 
@@ -33,7 +46,7 @@ const HOST = process.env.HOST || "127.0.0.1";
 const REQUESTED_PORT = parsePort(process.env.PORT || "5173");
 const PORT = await resolvePort(REQUESTED_PORT);
 const DEFAULT_MODEL =
-  process.env.MODEL || "mikemikeok/Qwythos-9B-Uncensored:latest";
+  process.env.MODEL || process.env.AGENT_MODEL || AGENT_MODEL;
 let DEFAULT_SYSTEM_PROMPT = "";
 const IDENTITY_PREFIX = "I am Mr Robot.\n\n";
 const FALLBACK_RESPONSE =
@@ -62,11 +75,15 @@ const AGENT_NUM_CTX = parseOptionalPositiveInteger(
 const AGENT_CONTEXT_CHAR_BUDGET = parseOptionalPositiveInteger(
   process.env.AGENT_CONTEXT_CHAR_BUDGET || "24000"
 );
+const AGENT_THINK = process.env.AGENT_THINK !== "0";
 const OPENING_BUFFER_LIMIT = 420;
 const STREAM_BUFFER_LIMIT = 700;
 const FORBIDDEN_IDENTITY_PATTERN =
   /\b(?:qwythos|empero\s+ai|language\s+model|base\s+model)\b/i;
 const FORBIDDEN_BASE_IDENTITY_PATTERN = /\b(?:qwythos|empero\s+ai)\b/i;
+const MAX_CONVERSATION_RUNS = 24;
+const MAX_RESUMED_TOOL_HISTORY = 120;
+const conversationRuns = new Map();
 
 const mimeTypes = new Map([
   [".html", "text/html; charset=utf-8"],
@@ -93,6 +110,10 @@ for (const tool of getProcessToolInfos()) {
   registerTool(tool);
 }
 
+for (const tool of getProjectToolInfos()) {
+  registerTool(tool);
+}
+
 for (const tool of getBrowserToolInfos()) {
   registerTool(tool);
 }
@@ -102,6 +123,10 @@ for (const tool of getWebToolInfos()) {
 }
 
 for (const tool of getWebAssessmentToolInfos()) {
+  registerTool(tool);
+}
+
+for (const tool of getWebResearchToolInfos()) {
   registerTool(tool);
 }
 
@@ -242,6 +267,7 @@ async function handleChat(req, res) {
   const model = cleanText(body.model) || DEFAULT_MODEL;
   const messages = applyDefaultPersona(normalizeMessages(body.messages));
   const options = normalizeOptions(body.options);
+  const conversationId = normalizeConversationId(body.conversationId);
 
   if (!messages.length) {
     sendStatus(res, 400, "No messages were provided");
@@ -266,6 +292,29 @@ async function handleChat(req, res) {
   res.once("close", abortClosedResponse);
 
   try {
+    const currentGoal = getLatestUserTask(messages);
+    const latestRequest = getLatestUserRequest(messages);
+    const savedRun = conversationId ? conversationRuns.get(conversationId) : null;
+    const shouldResume = Boolean(
+      savedRun?.goal &&
+      savedRun.goal === currentGoal &&
+      (isContinuationRequest(latestRequest) || savedRun.activeGoal === currentGoal)
+    );
+    const initialToolHistory = shouldResume
+      ? savedRun.toolHistory.slice(-MAX_RESUMED_TOOL_HISTORY)
+      : [];
+    const saveRunCheckpoint = (toolHistory, checkpoint = {}) => {
+      if (!conversationId) {
+        return;
+      }
+
+      saveConversationRun(conversationId, {
+        goal: currentGoal,
+        activeGoal: checkpoint.completed ? "" : currentGoal,
+        toolHistory: toolHistory.slice(-MAX_RESUMED_TOOL_HISTORY),
+        updatedAt: Date.now()
+      });
+    };
     let bufferedContent = "";
     let identitySent = false;
     let contentReleased = false;
@@ -276,6 +325,8 @@ async function handleChat(req, res) {
       model,
       messages,
       options,
+      initialToolHistory,
+      onCheckpoint: saveRunCheckpoint,
       signal: runController.signal
     })) {
       if (runController.signal.aborted) {
@@ -380,11 +431,19 @@ async function handleChat(req, res) {
   }
 }
 
-async function* streamAgentChat({ model, messages, options, signal }) {
+async function* streamAgentChat({
+  model,
+  messages,
+  options,
+  initialToolHistory = [],
+  onCheckpoint,
+  signal
+}) {
   const agentMessages = [...messages];
+  const taskContract = buildTaskContract(getLatestUserTask(agentMessages));
   const startedAt = Date.now();
   let lastStats = null;
-  let step = 0;
+  let step = initialToolHistory.length;
   let lastToolSignature = "";
   let repeatedToolCount = 0;
   let selfCheckCount = 0;
@@ -393,13 +452,29 @@ async function* streamAgentChat({ model, messages, options, signal }) {
   let loopRecoveryCount = 0;
   let lastSupervisorObjective = "";
   let lastSupervisorStep = -3;
-  const toolHistory = [];
+  const toolHistory = initialToolHistory.map((entry) => ({ ...entry }));
 
   yield {
     type: "agent",
     status: "workspace",
     message: `workspace locked on ${WORKSPACE_ROOT}`
   };
+
+  if (taskContract.projectRoot) {
+    yield {
+      type: "agent",
+      status: "scope",
+      message: `task root locked on ${taskContract.projectRoot}`
+    };
+  }
+
+  if (toolHistory.length) {
+    yield {
+      type: "agent",
+      status: "resumed",
+      message: `restored ${toolHistory.length} verified tool checkpoints for this goal`
+    };
+  }
 
   while (!signal?.aborted && shouldContinueAgentRun({ step, startedAt })) {
     yield {
@@ -415,7 +490,7 @@ async function* streamAgentChat({ model, messages, options, signal }) {
       model,
       messages: buildModelMessages(agentMessages, toolHistory),
       options,
-      tools: getNativeToolDefinitions(),
+      tools: getTurnNativeToolDefinitions(taskContract, toolHistory),
       signal
     });
     lastStats = result.stats;
@@ -486,14 +561,17 @@ async function* streamAgentChat({ model, messages, options, signal }) {
 
       if (
         goalCheck.complete &&
-        isLikelyActionTask(getLatestUserTask(agentMessages)) &&
-        toolHistory.length
+        isLikelyActionTask(getLatestUserTask(agentMessages))
       ) {
         goalCheck = {
           complete: false,
-          reason: "action-task evidence must pass the completion supervisor",
+          reason: toolHistory.length
+            ? "action-task evidence must pass the completion supervisor"
+            : "the action task has no tool evidence yet",
           next:
-            "update any unfinished plan steps, then call complete_task with the verified results"
+            toolHistory.length
+              ? "update any unfinished plan steps, then call complete_task with the verified results"
+              : "use the appropriate registered tool to begin the requested computer work"
         };
       }
 
@@ -684,6 +762,8 @@ async function* streamAgentChat({ model, messages, options, signal }) {
       type: "tool",
       name: toolCall.tool,
       status: "running",
+      step,
+      elapsedMs: Date.now() - startedAt,
       command: toolCall.input.command,
       path: getToolTarget(toolCall.input),
       reason: toolCall.reason || "agent action"
@@ -691,6 +771,7 @@ async function* streamAgentChat({ model, messages, options, signal }) {
 
     const toolResult = await safeRunAgentTool(toolCall, signal);
     toolHistory.push(compactToolHistoryEntry(toolResult));
+    onCheckpoint?.(toolHistory);
 
     yield {
       type: "tool",
@@ -700,6 +781,8 @@ async function* streamAgentChat({ model, messages, options, signal }) {
         : toolResult.ok === false
           ? "failed"
           : "done",
+      step,
+      elapsedMs: Date.now() - startedAt,
       command: toolResult.command,
       path: toolResult.path,
       cwd: toolResult.cwd,
@@ -716,6 +799,7 @@ async function* streamAgentChat({ model, messages, options, signal }) {
       agentMessages.push({
         role: "assistant",
         content: "",
+        ...(result.thinking ? { thinking: result.thinking } : {}),
         tool_calls: [toolCall.nativeCall]
       });
       agentMessages.push({
@@ -768,12 +852,13 @@ async function* streamAgentChat({ model, messages, options, signal }) {
     }
 
     if (toolResult.completion && toolResult.ok) {
-      const rejection = getCompletionRejection({
+      const rejection = await getCompletionRejection({
         messages: agentMessages,
         toolHistory
       });
 
       if (!rejection) {
+        onCheckpoint?.(toolHistory, { completed: true });
         yield {
           type: "agent",
           status: "finalizing",
@@ -840,7 +925,8 @@ async function safeRunAgentTool(toolCall, signal) {
     return {
       tool: toolCall.tool,
       cwd: WORKSPACE_ROOT,
-      ...result
+      ...result,
+      action: result.action || toolCall.input.action || ""
     };
   } catch (error) {
     return {
@@ -933,6 +1019,8 @@ function getToolCallSignature(toolCall) {
 function getToolTarget(input = {}) {
   return (
     input.path ||
+    input.destination ||
+    input.source ||
     input.entry ||
     input.url ||
     input.target ||
@@ -971,16 +1059,34 @@ function shouldRecoverFromRepeatedTool({ toolCall, toolHistory, messages }) {
 
 function getProgressOverride({ messages, toolHistory }) {
   const task = getLatestUserTask(messages);
+  const contract = buildTaskContract(task);
+
+  if (contract.requiresPlan && !getLatestPlan(toolHistory)) {
+    return {
+      reason: "the non-trivial action task has no execution plan",
+      next:
+        "call update_plan with concrete inspect, implement, test, and verification milestones; keep exactly one step in_progress"
+    };
+  }
+
+  const externalEvidenceProgress = getExternalEvidenceProgress({
+    contract,
+    toolHistory
+  });
+
+  if (externalEvidenceProgress) {
+    return externalEvidenceProgress;
+  }
 
   if (!isLikelyCreateTask(task)) {
-    return null;
+    return getExistingProjectProgress({ contract, toolHistory });
   }
 
   const writtenFiles = toolHistory
     .filter((entry) => entry.tool === "write_file" && entry.path)
     .map((entry) => entry.path);
-  const requestedRoot = extractRequestedProjectRoot(task);
-  const requestedFile = extractRequestedFilePath(task);
+  const requestedRoot = contract.projectRoot || extractRequestedProjectRoot(task);
+  const requestedFile = contract.requestedFile || extractRequestedFilePath(task);
   const nodeProject = isLikelyNodeProjectTask(task);
 
   if (!writtenFiles.length) {
@@ -1003,14 +1109,20 @@ function getProgressOverride({ messages, toolHistory }) {
   const indexFile = findLatestIndexHtml(writtenFiles);
   const projectRoot = requestedRoot || inferCreatedProjectRoot(toolHistory);
 
+  const expectedPackagePath = projectRoot && projectRoot !== "."
+    ? `${projectRoot}/package.json`
+    : "package.json";
+
   if (
     nodeProject &&
-    !writtenFiles.some((file) => /(?:^|\/)package\.json$/i.test(file)) &&
-    !toolHistory.some((entry) => /package\.json/i.test(entry.output || ""))
+    contract.requiresPackage &&
+    !writtenFiles.some(
+      (file) => path.normalize(file) === path.normalize(expectedPackagePath)
+    )
   ) {
     return {
-      reason: "the Node project is missing package metadata",
-      next: `create ${projectRoot === "." ? "" : `${projectRoot}/`}package.json with write_file`
+      reason: `the Node project is missing package metadata at its exact root ${projectRoot}`,
+      next: `create ${expectedPackagePath} with write_file; do not add another wrapper directory`
     };
   }
 
@@ -1071,11 +1183,37 @@ function getProgressOverride({ messages, toolHistory }) {
 
   if (
     /\breadme(?:\.md)?\b/i.test(task) &&
-    !writtenFiles.some((file) => /(?:^|\/)readme(?:\.md)?$/i.test(file))
+    !writtenFiles.some(
+      (file) =>
+        path.dirname(path.normalize(file)) === path.normalize(projectRoot) &&
+        /^readme(?:\.md)?$/i.test(path.basename(file))
+    )
   ) {
     return {
       reason: "the requested README has not been written",
       next: `write ${projectRoot === "." ? "" : `${projectRoot}/`}README.md with setup and usage`
+    };
+  }
+
+  const latestProjectMutationIndex = getLatestProjectMutationIndex(
+    toolHistory,
+    projectRoot
+  );
+  const latestProjectInspectionIndex = findLastIndex(
+    toolHistory,
+    (entry) =>
+      entry.tool === "inspect_project" &&
+      path.normalize(entry.path || "") === path.normalize(projectRoot)
+  );
+
+  if (
+    projectRoot &&
+    latestProjectMutationIndex >= 0 &&
+    latestProjectInspectionIndex <= latestProjectMutationIndex
+  ) {
+    return {
+      reason: "the generated project structure has not been inspected after its latest edit",
+      next: `call inspect_project with path ${projectRoot} and fix every reported structural issue before running tests`
     };
   }
 
@@ -1106,7 +1244,7 @@ function getProgressOverride({ messages, toolHistory }) {
   if (
     projectRoot &&
     /\b(?:automated\s+)?tests?\b|\btest\s+suite\b/i.test(task) &&
-    !hasScopedPassingTest(toolHistory, projectRoot)
+    !hasVerifiedProjectTest(toolHistory, projectRoot)
   ) {
     const failedTestIndex = findLatestFailedScopedTestIndex(
       toolHistory,
@@ -1123,7 +1261,7 @@ function getProgressOverride({ messages, toolHistory }) {
       const successfulMutationIndex = findLastIndex(
         toolHistory,
         (entry) =>
-          ["write_file", "edit_file"].includes(entry.tool) &&
+          ["write_file", "edit_file", "apply_patch"].includes(entry.tool) &&
           entry.ok !== false
       );
 
@@ -1207,14 +1345,22 @@ function getProgressOverride({ messages, toolHistory }) {
   }
 
   if (
+    contract.requiresBrowser &&
+    !hasVerifiedBrowserEvidence(toolHistory, projectRoot, contract)
+  ) {
+    return getBrowserEvidenceProgress(contract, projectRoot, indexFile);
+  }
+
+  if (
     projectRoot &&
-    /\bverify\b[\s\S]*\bcli\b[\s\S]*\bsample\b|\bcli\b[\s\S]*\bsample file\b/i.test(
-      task
-    )
+    contract.requiresSampleRun
   ) {
     const samplePath = `${projectRoot}/sample.txt`;
 
-    if (!writtenFiles.some((file) => path.normalize(file) === path.normalize(samplePath))) {
+    if (
+      contract.requiresSampleFile &&
+      !writtenFiles.some((file) => path.normalize(file) === path.normalize(samplePath))
+    ) {
       return {
         reason: "the requested sample-file CLI verification has no sample artifact yet",
         next: `write a small representative text file at ${samplePath} with write_file`
@@ -1222,12 +1368,14 @@ function getProgressOverride({ messages, toolHistory }) {
     }
 
     if (
-      !hasCliSampleVerification({
-        toolHistory,
-        projectRoot,
-        writtenFiles,
-        samplePath
-      })
+      contract.requiresSampleFile
+        ? !hasCliSampleVerification({
+            toolHistory,
+            projectRoot,
+            writtenFiles,
+            samplePath
+          })
+        : !hasGenericSampleVerification({ toolHistory, projectRoot })
     ) {
       const cliFile =
         writtenFiles.find(
@@ -1238,13 +1386,218 @@ function getProgressOverride({ messages, toolHistory }) {
           (file) => !isLikelyTestFile(file) && /\.m?js$/i.test(file)
         );
       return {
-        reason: "the actual CLI has not been run successfully against the requested sample file",
-        next: `run ${cliFile || "the generated CLI"} against ${samplePath} with shell and capture its non-empty output`
+        reason: contract.requiresSampleFile
+          ? "the actual CLI has not been run successfully against the requested sample file"
+          : "the requested real sample command has not been run successfully after the latest project change",
+        next: contract.requiresSampleFile
+          ? `run ${cliFile || "the generated CLI"} against ${samplePath} with shell and capture its non-empty output`
+          : `run a representative command for ${cliFile || "the generated project"} with shell from ${projectRoot} and inspect its non-empty output`
       };
     }
   }
 
   return null;
+}
+
+function getExternalEvidenceProgress({ contract, toolHistory }) {
+  if (contract.researchTask) {
+    const latestSearchIndex = findLastIndex(
+      toolHistory,
+      (entry) =>
+        entry.tool === "web_search" && entry.ok !== false && !entry.blocked
+    );
+    const fetchedSourceAfterSearch = toolHistory.some(
+      (entry, index) =>
+        index > latestSearchIndex &&
+        entry.tool === "web_fetch" &&
+        entry.ok !== false &&
+        !entry.blocked
+    );
+
+    if (latestSearchIndex < 0) {
+      return {
+        reason: "the research task has no current source discovery evidence",
+        next: "call web_search with a focused query for authoritative current sources"
+      };
+    }
+
+    if (!fetchedSourceAfterSearch) {
+      return {
+        reason: "search snippets are not enough to support the requested research",
+        next: "call web_fetch on the most relevant authoritative search result and inspect the page content"
+      };
+    }
+  }
+
+  if (
+    contract.networkTask &&
+    !contract.researchTask &&
+    !toolHistory.some(
+      (entry) =>
+        [
+          "dns_lookup",
+          "http_request",
+          "web_probe",
+          "web_search",
+          "web_fetch",
+          "browser_open"
+        ].includes(entry.tool) &&
+        entry.ok !== false &&
+        !entry.blocked
+    )
+  ) {
+    return {
+      reason: "the network task has no target evidence yet",
+      next: /https?:\/\//i.test(contract.goal)
+        ? "call web_probe or web_fetch on the user-provided URL"
+        : "call the most relevant DNS, HTTP, search, or browser tool to collect real target evidence"
+    };
+  }
+
+  return null;
+}
+
+function getExistingProjectProgress({ contract, toolHistory }) {
+  const projectRoot = contract.projectRoot || inferCreatedProjectRoot(toolHistory);
+
+  if (!contract.requiresVerification || !projectRoot) {
+    return null;
+  }
+
+  const latestMutationIndex = getLatestProjectMutationIndex(
+    toolHistory,
+    projectRoot
+  );
+  const failedVerificationIndex = findLastIndex(
+    toolHistory,
+    (entry, index) =>
+      index > latestMutationIndex &&
+      entry.tool === "shell" &&
+      entry.exitCode !== null &&
+      entry.exitCode !== 0 &&
+      isVerificationCommand(entry.command || "")
+  );
+
+  if (failedVerificationIndex >= 0) {
+    const failure = toolHistory[failedVerificationIndex];
+    const referencedPath = getFailureReferencedKnownPath(
+      toolHistory,
+      failedVerificationIndex
+    );
+    const latestRelevantRead = findLastIndex(
+      toolHistory,
+      (entry, index) =>
+        index > failedVerificationIndex &&
+        entry.tool === "read_file" &&
+        entry.ok !== false &&
+        (!referencedPath || entry.path === referencedPath)
+    );
+
+    return latestRelevantRead >= 0
+      ? {
+          reason: `the latest scoped verification still fails: ${truncateText(failure.output, 320).replace(/\n+/g, " ")}`,
+          next: referencedPath
+            ? `edit ${referencedPath} to fix the root cause shown by the failure and recent file evidence before rerunning verification`
+            : "edit the source responsible for the observed failure before rerunning the same scoped verification"
+        }
+      : {
+          reason: `the latest scoped verification failed: ${truncateText(failure.output, 320).replace(/\n+/g, " ")}`,
+          next: referencedPath
+            ? `inspect ${referencedPath} with read_file, diagnose the root cause, then edit it before rerunning verification`
+            : "inspect the source named by the failure with read_file, diagnose the root cause, then edit it before rerunning verification"
+        };
+  }
+
+  if (latestMutationIndex < 0) {
+    return null;
+  }
+
+  if (!hasVerifiedProjectCheck(toolHistory, projectRoot)) {
+    return {
+      reason: "the project changed after its latest successful verification",
+      next: `run the most relevant status-preserving test, build, lint, or syntax check from ${projectRoot}`
+    };
+  }
+
+  if (
+    contract.requiresBrowser &&
+    !hasVerifiedBrowserEvidence(toolHistory, projectRoot, contract)
+  ) {
+    return getBrowserEvidenceProgress(contract, projectRoot, "");
+  }
+
+  if (
+    contract.requiresSampleRun &&
+    !hasGenericSampleVerification({ toolHistory, projectRoot })
+  ) {
+    return {
+      reason: "the requested representative command has not run successfully after verification",
+      next: `run a real representative command from ${projectRoot} and inspect its non-empty output`
+    };
+  }
+
+  return null;
+}
+
+function getBrowserEvidenceProgress(contract, projectRoot, indexFile) {
+  const target = indexFile || projectRoot;
+
+  if (contract.requiresScreenshot) {
+    return {
+      reason: "the requested browser screenshot has not been captured after the latest project change",
+      next: `open ${target} with browser_open, exercise the page as needed, then call browser_action with action screenshot`
+    };
+  }
+
+  if (contract.requiresBrowserInteraction) {
+    return {
+      reason: "the requested browser workflow has not been exercised after the latest project change",
+      next: `open ${target} with browser_open and use browser_action to exercise the main workflow`
+    };
+  }
+
+  return {
+    reason: "the rendered project has not been inspected in a real browser after its latest change",
+    next: `open ${target} with browser_open and inspect the rendered page`
+  };
+}
+
+function hasGenericSampleVerification({ toolHistory, projectRoot }) {
+  const latestMutationIndex = getLatestProjectMutationIndex(
+    toolHistory,
+    projectRoot
+  );
+  const latestVerificationIndex = findLastIndex(
+    toolHistory,
+    (entry) =>
+      entry.tool === "shell" &&
+      entry.exitCode === 0 &&
+      isVerificationCommand(entry.command || "")
+  );
+  const requiredAfterIndex = Math.max(
+    latestMutationIndex,
+    latestVerificationIndex
+  );
+
+  return toolHistory.some((entry, index) => {
+    if (
+      index <= requiredAfterIndex ||
+      entry.tool !== "shell" ||
+      entry.exitCode !== 0 ||
+      isVerificationCommand(entry.command || "") ||
+      !entry.output ||
+      entry.output === "[no output]"
+    ) {
+      return false;
+    }
+
+    const relativeCwd =
+      path.relative(WORKSPACE_ROOT, entry.cwd || WORKSPACE_ROOT) || ".";
+    return (
+      relativeCwd === projectRoot ||
+      relativeCwd.startsWith(`${projectRoot}${path.sep}`)
+    );
+  });
 }
 
 function hasCliSampleVerification({
@@ -1256,9 +1609,26 @@ function hasCliSampleVerification({
   const cliFiles = writtenFiles.filter(
     (file) => !isLikelyTestFile(file) && /\.m?js$/i.test(file)
   );
+  const latestMutationIndex = getLatestProjectMutationIndex(
+    toolHistory,
+    projectRoot
+  );
+  const latestPassingTestIndex = findLastIndex(
+    toolHistory,
+    (entry) =>
+      entry.tool === "shell" &&
+      entry.exitCode === 0 &&
+      isTestCommand(entry.command || "") &&
+      (path.relative(WORKSPACE_ROOT, entry.cwd || WORKSPACE_ROOT) === projectRoot ||
+        path.relative(WORKSPACE_ROOT, entry.cwd || WORKSPACE_ROOT).startsWith(
+          `${projectRoot}${path.sep}`
+        ))
+  );
 
-  return toolHistory.some((entry) => {
+  return toolHistory.some((entry, index) => {
     if (
+      index <= latestMutationIndex ||
+      (latestPassingTestIndex >= 0 && index <= latestPassingTestIndex) ||
       entry.tool !== "shell" ||
       entry.exitCode !== 0 ||
       isTestCommand(entry.command || "") ||
@@ -1291,6 +1661,8 @@ function hasCliSampleVerification({
 
 function getToolCallCorrection({ toolCall, messages, toolHistory }) {
   const registeredToolNames = getAgentManifest().tools.map((tool) => tool.name);
+  const task = getLatestUserTask(messages);
+  const contract = buildTaskContract(task);
 
   if (!registeredToolNames.includes(toolCall.tool)) {
     const progressOverride = getProgressOverride({ messages, toolHistory });
@@ -1302,11 +1674,25 @@ function getToolCallCorrection({ toolCall, messages, toolHistory }) {
     };
   }
 
+  if (
+    contract.requiresPlan &&
+    !getLatestPlan(toolHistory) &&
+    toolCall.tool !== "update_plan"
+  ) {
+    return {
+      reason: "a non-trivial action task must establish its execution plan before changing files or running commands",
+      next:
+        "call update_plan now with concrete inspect, implement, test, and verification steps and exactly one in_progress step"
+    };
+  }
+
   const proposedArtifactText =
     toolCall.tool === "write_file"
       ? toolCall.input.content
       : toolCall.tool === "edit_file"
         ? toolCall.input.new_text
+        : toolCall.tool === "apply_patch" && Array.isArray(toolCall.input.edits)
+          ? toolCall.input.edits.map((edit) => edit?.new_text || "").join("\n")
         : "";
 
   if (
@@ -1382,7 +1768,7 @@ function getToolCallCorrection({ toolCall, messages, toolHistory }) {
       const latestSuccessfulMutation = findLastIndex(
         toolHistory,
         (entry) =>
-          ["write_file", "edit_file"].includes(entry.tool) &&
+          ["write_file", "edit_file", "apply_patch"].includes(entry.tool) &&
           entry.ok !== false
       );
 
@@ -1403,16 +1789,34 @@ function getToolCallCorrection({ toolCall, messages, toolHistory }) {
     return null;
   }
 
-  const task = getLatestUserTask(messages);
-
   if (!isLikelyCreateTask(task)) {
     return null;
   }
 
-  const projectRoot = extractRequestedProjectRoot(task);
+  const projectRoot = contract.projectRoot || extractRequestedProjectRoot(task);
 
   if (!projectRoot) {
     return null;
+  }
+
+  if (contract.requiresPackage) {
+    const expectedPackagePath = path.normalize(`${projectRoot}/package.json`);
+    const hasRootPackage = toolHistory.some(
+      (entry) =>
+        ["write_file", "edit_file", "apply_patch"].includes(entry.tool) &&
+        entry.ok !== false &&
+        path.normalize(entry.path || "") === expectedPackagePath
+    );
+
+    if (
+      !hasRootPackage &&
+      path.normalize(toolCall.input.path || "") !== expectedPackagePath
+    ) {
+      return {
+        reason: `the first Node package manifest must be written at the exact requested root, not in a nested wrapper directory`,
+        next: `write ${expectedPackagePath} with write_file now`
+      };
+    }
   }
 
   const rootPath = path.resolve(WORKSPACE_ROOT, projectRoot);
@@ -1508,7 +1912,7 @@ function getDependencyFreeProgress({ task, toolHistory, projectRoot }) {
   const latestPackageMutation = findLastIndex(
     toolHistory,
     (entry) =>
-      ["write_file", "edit_file"].includes(entry.tool) &&
+      ["write_file", "edit_file", "apply_patch"].includes(entry.tool) &&
       path.normalize(entry.path || "") === path.normalize(packagePath) &&
       entry.ok !== false
   );
@@ -1573,7 +1977,7 @@ function getGeneratedIdentityLeakProgress({ toolHistory, projectRoot }) {
   const latestMutationIndex = findLastIndex(
     toolHistory,
     (entry) =>
-      ["write_file", "edit_file"].includes(entry.tool) &&
+      ["write_file", "edit_file", "apply_patch"].includes(entry.tool) &&
       path.normalize(entry.path || "") === path.normalize(leakPath) &&
       entry.ok !== false
   );
@@ -1625,7 +2029,7 @@ function getPackageTestProgress({
   const latestPackageMutation = findLastIndex(
     toolHistory,
     (entry) =>
-      ["write_file", "edit_file"].includes(entry.tool) &&
+      ["write_file", "edit_file", "apply_patch"].includes(entry.tool) &&
       path.normalize(entry.path || "") === path.normalize(packagePath) &&
       entry.ok !== false
   );
@@ -1693,7 +2097,7 @@ function parseJsonToolOutput(output) {
   }
 }
 
-function getCompletionRejection({ messages, toolHistory }) {
+async function getCompletionRejection({ messages, toolHistory }) {
   const progressOverride = getProgressOverride({ messages, toolHistory });
 
   if (progressOverride) {
@@ -1701,6 +2105,7 @@ function getCompletionRejection({ messages, toolHistory }) {
   }
 
   const task = getLatestUserTask(messages);
+  const contract = buildTaskContract(task);
   const meaningfulResults = toolHistory.filter(
     (entry) =>
       !["update_plan", "complete_task"].includes(entry.tool) &&
@@ -1712,7 +2117,17 @@ function getCompletionRejection({ messages, toolHistory }) {
     return "the task asks for computer work, but no successful execution evidence exists yet";
   }
 
-  const projectRoot = inferCreatedProjectRoot(toolHistory);
+  const projectRoot = contract.projectRoot || inferCreatedProjectRoot(toolHistory);
+
+  if (contract.projectRoot) {
+    const inspection = await inspectTaskArtifacts(contract);
+
+    if (!inspection.ok) {
+      return `filesystem verification failed for ${contract.projectRoot}: ${inspection.issues.join(
+        "; "
+      )}; fix the reported artifacts, inspect the project again, and rerun verification`;
+    }
+  }
 
   if (
     projectRoot &&
@@ -1743,33 +2158,49 @@ function getCompletionRejection({ messages, toolHistory }) {
   if (
     projectRoot &&
     /\b(?:automated\s+)?tests?\b|\btest\s+suite\b/i.test(task) &&
-    !hasScopedPassingTest(toolHistory, projectRoot)
+    !hasVerifiedProjectTest(toolHistory, projectRoot)
   ) {
     return `no passing test command has been recorded inside ${projectRoot}`;
   }
 
-  const latestPlan = [...toolHistory]
-    .reverse()
-    .find((entry) => Array.isArray(entry.plan))?.plan;
+  if (
+    projectRoot &&
+    contract.requiresVerification &&
+    getLatestProjectMutationIndex(toolHistory, projectRoot) >= 0 &&
+    !hasVerifiedProjectCheck(toolHistory, projectRoot)
+  ) {
+    return `the latest change in ${projectRoot} has no fresh successful test, build, lint, static web check, or syntax check`;
+  }
+
+  if (
+    contract.requiresBrowser &&
+    !hasVerifiedBrowserEvidence(toolHistory, projectRoot, contract)
+  ) {
+    return "the requested browser verification is missing or older than the latest project change";
+  }
+
+  const latestPlan = getLatestPlan(toolHistory);
+
+  if (contract.requiresPlan && !latestPlan) {
+    return "the task has no execution plan; call update_plan and verify every milestone before completion";
+  }
 
   if (latestPlan?.some((item) => item.status !== "completed")) {
-    return "the current plan still contains pending or in-progress work";
+    return "the current plan still contains pending or in-progress work; call update_plan with verified milestones marked completed";
   }
 
   return "";
 }
 
 function isLikelyActionTask(task) {
-  return /\b(?:create|build|make|generate|scaffold|write|implement|add|edit|change|fix|debug|install|run|start|test|check|inspect|analy[sz]e|search|find|download|deploy|open|pentest|scan|audit|refactor|review)\b/i.test(
-    task || ""
-  );
+  return buildTaskContract(task).action;
 }
 
 function inferCreatedProjectRoot(toolHistory) {
   const paths = toolHistory
     .filter(
       (entry) =>
-        ["write_file", "edit_file"].includes(entry.tool) && entry.path
+        ["write_file", "edit_file", "apply_patch"].includes(entry.tool) && entry.path
     )
     .map((entry) => path.normalize(entry.path));
 
@@ -1819,29 +2250,6 @@ function extractRequestedWorkspacePath(task) {
     String(task || "")
   );
   return match ? path.normalize(match[1].replace(/[.,;:]+$/g, "")) : "";
-}
-
-function hasScopedPassingTest(toolHistory, projectRoot) {
-  const escapedRoot = escapeRegExp(projectRoot);
-  const projectCommandPattern = new RegExp(
-    `(?:\\bcd\\s+['\"]?${escapedRoot}(?:['\"]?\\s*(?:&&|;))|${escapedRoot})`
-  );
-
-  return toolHistory.some((entry) => {
-    if (
-      entry.tool !== "shell" ||
-      entry.exitCode !== 0 ||
-      !isTestCommand(entry.command || "") ||
-      commandMasksExitStatus(entry.command || "")
-    ) {
-      return false;
-    }
-
-    const relativeCwd = path.relative(WORKSPACE_ROOT, entry.cwd || WORKSPACE_ROOT) || ".";
-    const cwdIsScoped =
-      relativeCwd === projectRoot || relativeCwd.startsWith(`${projectRoot}${path.sep}`);
-    return cwdIsScoped || projectCommandPattern.test(entry.command || "");
-  });
 }
 
 function findLatestFailedScopedTestIndex(toolHistory, projectRoot) {
@@ -1976,7 +2384,7 @@ function hasNodeCheckAfterLatestJsWrite(toolHistory, jsFiles = []) {
   const latestJsWriteIndex = findLastIndex(
     toolHistory,
     (entry) =>
-      ["write_file", "edit_file"].includes(entry.tool) &&
+      ["write_file", "edit_file", "apply_patch"].includes(entry.tool) &&
       /\.m?js$/i.test(entry.path || "")
   );
 
@@ -2047,7 +2455,7 @@ function hasWebAppCheckAfterLatestWebWrite(toolHistory) {
   const latestWebWriteIndex = findLastIndex(
     toolHistory,
     (entry) =>
-      ["write_file", "edit_file"].includes(entry.tool) &&
+      ["write_file", "edit_file", "apply_patch"].includes(entry.tool) &&
       /\.(?:html|css|m?js)$/i.test(entry.path || "")
   );
 
@@ -2089,7 +2497,9 @@ function compactToolHistoryEntry(result) {
     status: result.status || "",
     processId: result.processId || "",
     sessionId: result.sessionId || "",
+    action: result.action || "",
     artifact: result.artifact || "",
+    project: result.project || null,
     plan: Array.isArray(result.plan) ? result.plan : null,
     completion: result.completion || null,
     output: truncateText(result.output || "", 900)
@@ -2176,6 +2586,7 @@ function buildModelMessages(messages, toolHistory) {
   const memory = buildAgentMemory(toolHistory);
   const latestRequest = getLatestUserRequest(messages);
   const currentGoal = getLatestUserTask(messages);
+  const taskContract = formatTaskContract(buildTaskContract(currentGoal));
   const followUpContext =
     latestRequest && latestRequest !== currentGoal
       ? [
@@ -2191,6 +2602,12 @@ function buildModelMessages(messages, toolHistory) {
       role: "user",
       content: `CURRENT USER GOAL:\n${currentGoal}`
     },
+    taskContract
+      ? {
+          role: "user",
+          content: taskContract
+        }
+      : null,
     followUpContext
       ? {
           role: "user",
@@ -2223,7 +2640,10 @@ function compactMessageForContext(message) {
 
   return {
     ...message,
-    content: truncateText(content, limit)
+    content: truncateText(content, limit),
+    ...(message.thinking
+      ? { thinking: truncateText(message.thinking, 1200) }
+      : {})
   };
 }
 
@@ -2285,6 +2705,7 @@ function getMessagesCharLength(messages) {
     return (
       total +
       String(message.content || "").length +
+      String(message.thinking || "").length +
       JSON.stringify(message.tool_calls || []).length +
       24
     );
@@ -2322,15 +2743,19 @@ async function collectAssistantContent({
   messages,
   options,
   tools,
+  format,
+  think = AGENT_THINK,
   signal,
   maxTokens = AGENT_DECISION_MAX_TOKENS
 }) {
   let attemptMessages = messages;
   let attemptMaxTokens = maxTokens;
   let contextRetries = 0;
+  let previousCompaction = "";
 
   while (true) {
     let content = "";
+    let thinking = "";
     let stats = null;
     let toolCalls = [];
     const chatOptions = withTurnTokenLimit(options, attemptMaxTokens);
@@ -2341,6 +2766,8 @@ async function collectAssistantContent({
         messages: attemptMessages,
         options: chatOptions,
         tools,
+        format,
+        think,
         signal
       })) {
         if (event.type === "token") {
@@ -2351,13 +2778,18 @@ async function collectAssistantContent({
           stats = event.stats;
         }
 
+        if (event.type === "thinking") {
+          thinking += event.content;
+        }
+
         if (event.type === "tool_calls") {
-          toolCalls = event.toolCalls;
+          toolCalls = mergeStreamedToolCalls(toolCalls, event.toolCalls);
         }
       }
 
       return {
         content,
+        thinking,
         stats,
         toolCalls,
         contextRetries
@@ -2365,8 +2797,7 @@ async function collectAssistantContent({
     } catch (error) {
       if (
         content ||
-        !isContextOverflowError(error) ||
-        contextRetries >= 3
+        !isContextOverflowError(error)
       ) {
         throw error;
       }
@@ -2381,15 +2812,94 @@ async function collectAssistantContent({
         900,
         availableTokens - attemptMaxTokens - 320
       );
-      const retryCharBudget = Math.floor(
-        promptTokenBudget * (3.2 - contextRetries * 0.2)
+      const retryCharBudget = Math.max(
+        1200,
+        Math.floor(
+          promptTokenBudget * Math.max(1.4, 3.2 - contextRetries * 0.2)
+        )
       );
-      attemptMessages = compactMessagesForContextRetry(
+      let compactedMessages = compactMessagesForContextRetry(
         attemptMessages,
         retryCharBudget
       );
+      let compaction = JSON.stringify(compactedMessages);
+
+      if (compaction === previousCompaction) {
+        compactedMessages = compactMessagesForContextRetry(
+          attemptMessages,
+          Math.max(900, Math.floor(getMessagesCharLength(attemptMessages) * 0.7))
+        );
+        compaction = JSON.stringify(compactedMessages);
+      }
+
+      if (compaction === previousCompaction) {
+        throw new Error(
+          `${error.message} Automatic compaction reached the smallest stable prompt; increase AGENT_NUM_CTX or use a model profile with a larger context window.`
+        );
+      }
+
+      previousCompaction = compaction;
+      attemptMessages = compactedMessages;
     }
   }
+}
+
+function mergeStreamedToolCalls(currentCalls, incomingCalls) {
+  const merged = [...(currentCalls || [])];
+
+  for (let incomingIndex = 0; incomingIndex < (incomingCalls || []).length; incomingIndex += 1) {
+    const incoming = incomingCalls[incomingIndex];
+    const callIndex = incoming?.function?.index ?? incoming?.index ?? incomingIndex;
+    const existingIndex = merged.findIndex((candidate, candidateIndex) => {
+      if (incoming?.id && candidate?.id) {
+        return incoming.id === candidate.id;
+      }
+
+      const candidateCallIndex =
+        candidate?.function?.index ?? candidate?.index ?? candidateIndex;
+      return candidateCallIndex === callIndex;
+    });
+
+    if (existingIndex < 0) {
+      merged.push(incoming);
+      continue;
+    }
+
+    const existing = merged[existingIndex];
+    const existingArguments = existing?.function?.arguments;
+    const incomingArguments = incoming?.function?.arguments;
+    let combinedArguments = incomingArguments ?? existingArguments ?? {};
+
+    if (
+      existingArguments &&
+      incomingArguments &&
+      typeof existingArguments === "object" &&
+      typeof incomingArguments === "object"
+    ) {
+      combinedArguments = {
+        ...existingArguments,
+        ...incomingArguments
+      };
+    } else if (
+      typeof existingArguments === "string" &&
+      typeof incomingArguments === "string" &&
+      !incomingArguments.startsWith(existingArguments)
+    ) {
+      combinedArguments = `${existingArguments}${incomingArguments}`;
+    }
+
+    merged[existingIndex] = {
+      ...existing,
+      ...incoming,
+      function: {
+        ...(existing?.function || {}),
+        ...(incoming?.function || {}),
+        arguments: combinedArguments
+      }
+    };
+  }
+
+  return merged;
 }
 
 async function requestForcedToolCall({
@@ -2455,8 +2965,59 @@ async function requestForcedToolCall({
   return toolCall?.tool === preferredTool ? toolCall : null;
 }
 
-function getNativeToolDefinitions() {
-  return getAgentManifest().tools.map(toNativeToolDefinition);
+function getTurnNativeToolDefinitions(contract, toolHistory) {
+  const tools = getAgentManifest().tools;
+
+  if (!contract?.action) {
+    return [];
+  }
+
+  if (contract.requiresPlan && !getLatestPlan(toolHistory)) {
+    const planTool = tools.find((tool) => tool.name === "update_plan");
+    return planTool ? [toNativeToolDefinition(planTool)] : [];
+  }
+
+  const coreToolNames = new Set([
+    "update_plan",
+    "complete_task",
+    "list_files",
+    "read_file",
+    "write_file",
+    "move_path",
+    "delete_file",
+    "search_files",
+    "edit_file",
+    "apply_patch",
+    "shell",
+    "start_process",
+    "read_process",
+    "write_process",
+    "stop_process",
+    "inspect_project",
+    "tool_inventory"
+  ]);
+
+  if (contract.webProject) {
+    coreToolNames.add("check_web_app");
+    coreToolNames.add("browser_open");
+    coreToolNames.add("browser_action");
+    coreToolNames.add("browser_close");
+  }
+
+  if (contract.networkTask) {
+    coreToolNames.add("dns_lookup");
+    coreToolNames.add("http_request");
+    coreToolNames.add("web_probe");
+    coreToolNames.add("web_search");
+    coreToolNames.add("web_fetch");
+    coreToolNames.add("browser_open");
+    coreToolNames.add("browser_action");
+    coreToolNames.add("browser_close");
+  }
+
+  return tools
+    .filter((tool) => coreToolNames.has(tool.name))
+    .map(toNativeToolDefinition);
 }
 
 function toNativeToolDefinition(tool) {
@@ -2597,19 +3158,28 @@ function compactMessagesForContextRetry(messages, budget) {
     .slice(-5)
     .map((message) => ({
       ...message,
-      content: truncateText(message.content, 1800)
+      content: truncateText(message.content, 1800),
+      ...(message.thinking
+        ? { thinking: truncateText(message.thinking, 800) }
+        : {})
     }));
   const compacted = [
     system
       ? {
           ...system,
-          content: truncateText(system.content, 6200)
+          content: truncateText(
+            system.content,
+            Math.max(2600, Math.min(6200, Math.floor(budget * 0.55)))
+          )
         }
       : null,
     goal
       ? {
           ...goal,
-          content: truncateText(goal.content, 2400)
+          content: truncateText(
+            goal.content,
+            Math.max(900, Math.min(2400, Math.floor(budget * 0.2)))
+          )
         }
       : null,
     ...recent
@@ -2623,7 +3193,10 @@ function compactMessagesForContextRetry(messages, budget) {
     for (let index = compacted.length - 1; index >= 1; index -= 1) {
       compacted[index] = {
         ...compacted[index],
-        content: truncateText(compacted[index].content, 900)
+        content: truncateText(compacted[index].content, 900),
+        ...(compacted[index].thinking
+          ? { thinking: truncateText(compacted[index].thinking, 400) }
+          : {})
       };
     }
   }
@@ -2686,6 +3259,17 @@ async function checkGoalCompletion({
       ...options,
       temperature: 0
     },
+    format: {
+      type: "object",
+      properties: {
+        complete: { type: "boolean" },
+        reason: { type: "string" },
+        next: { type: "string" }
+      },
+      required: ["complete", "reason", "next"],
+      additionalProperties: false
+    },
+    think: false,
     signal,
     maxTokens: AGENT_CHECK_MAX_TOKENS
   });
@@ -2936,7 +3520,11 @@ function normalizeNativeToolCall(call) {
     ...normalized,
     nativeCall: {
       ...(call.id ? { id: call.id } : {}),
+      ...(call.type ? { type: call.type } : { type: "function" }),
       function: {
+        ...(Number.isInteger(call.function.index)
+          ? { index: call.function.index }
+          : {}),
         name: normalized.tool,
         arguments: nativeArguments
       }
@@ -3296,6 +3884,21 @@ function normalizeOptions(options = {}) {
 
 function cleanText(value) {
   return typeof value === "string" ? value.trim() : "";
+}
+
+function normalizeConversationId(value) {
+  const id = cleanText(value);
+  return /^[a-z0-9._:-]{8,120}$/i.test(id) ? id : "";
+}
+
+function saveConversationRun(conversationId, state) {
+  conversationRuns.delete(conversationId);
+  conversationRuns.set(conversationId, state);
+
+  while (conversationRuns.size > MAX_CONVERSATION_RUNS) {
+    const oldestId = conversationRuns.keys().next().value;
+    conversationRuns.delete(oldestId);
+  }
 }
 
 async function sendJson(res, payload, status = 200) {
